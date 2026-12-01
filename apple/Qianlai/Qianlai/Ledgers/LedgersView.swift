@@ -13,12 +13,17 @@ struct LedgersView: View {
     @Environment(LedgerStore.self) private var ledgerStore
     @Environment(ProjectStore.self) private var projectStore
     @Environment(LedgerTransferStore.self) private var transferStore
+    @Environment(LocalTransferStore.self) private var localTransfer
+    @Environment(AuthManager.self) private var authManager
     @Environment(ToastCenter.self) private var toast
     @State private var editingLedger: QianlaiLedger?
-    @State private var exportingLedger: QianlaiLedger?
     /// The import sheet's destination, fixed by where it was opened from:
-    /// the toolbar restores into a new ledger, a row merges into that one.
+    /// the toolbar restores into a new ledger (cloud or local — the
+    /// landing menu picks), a row merges into that one.
     @State private var importTarget: ImportTarget?
+    @State private var exportingLedger: QianlaiLedger?
+    @State private var localExportingLedger: QianlaiLedger?
+    @State private var upgradingLedger: QianlaiLedger?
     @State private var isShowingCreate = false
     @State private var membersLedger: QianlaiLedger?
     @State private var ledgerPendingDelete: QianlaiLedger?
@@ -38,21 +43,25 @@ struct LedgersView: View {
 
     /// Where an import sheet lands. Distinct from the store's own
     /// `LedgerImportTarget` so the sheet binding stays `Identifiable`
-    /// without teaching the store about SwiftUI.
+    /// without teaching the store about SwiftUI. `.newLocal` is T3.3's
+    /// landing extension — the cloud new/merge pair is untouched (AC6.2).
     private enum ImportTarget: Identifiable {
         case new
+        case newLocal
         case merge(QianlaiLedger)
 
         var id: String {
             switch self {
             case .new: return "new"
+            case .newLocal: return "newLocal"
             case .merge(let ledger): return "merge-\(ledger.id)"
             }
         }
 
-        var transferTarget: LedgerImportTarget {
+        var transferTarget: LedgerImportTarget? {
             switch self {
             case .new: return .new(name: nil)
+            case .newLocal: return nil
             case .merge(let ledger): return .merge(ledgerId: ledger.id)
             }
         }
@@ -196,12 +205,31 @@ struct LedgersView: View {
                 .accessibilityLabel(Text(L10n.string("ledgers.create", defaultValue: "Create Ledger")))
             }
             ToolbarItem(placement: .secondaryAction) {
-                // Restore is account-level — the file brings its own
+                // Import is account-level — the file brings its own
                 // ledger — so it lives on the toolbar rather than on any
-                // one row.
-                Button {
-                    transferStore.resetImport()
-                    importTarget = .new
+                // one row. The landing menu is T3.3's extension: restore
+                // as a new CLOUD ledger (the original behavior), or
+                // import as a new LOCAL ledger. Merge stays row-level and
+                // cloud-only.
+                Menu {
+                    Button {
+                        transferStore.resetImport()
+                        importTarget = .new
+                    } label: {
+                        Label(
+                            L10n.string("transfer.import.landing.cloud", defaultValue: "恢复为新云账本"),
+                            systemImage: "icloud.and.arrow.down"
+                        )
+                    }
+                    Button {
+                        localTransfer.resetImport()
+                        importTarget = .newLocal
+                    } label: {
+                        Label(
+                            L10n.string("transfer.import.landing.local", defaultValue: "导入为本地账本"),
+                            systemImage: "internaldrive"
+                        )
+                    }
                 } label: {
                     Image(systemName: "square.and.arrow.down")
                 }
@@ -239,8 +267,18 @@ struct LedgersView: View {
         .sheet(item: $exportingLedger) { ledger in
             LedgerExportView(ledger: ledger)
         }
+        .sheet(item: $localExportingLedger) { ledger in
+            LocalLedgerExportView(ledger: ledger)
+        }
+        .sheet(item: $upgradingLedger) { ledger in
+            LocalLedgerUpgradeView(ledger: ledger)
+        }
         .sheet(item: $importTarget) { target in
-            LedgerImportView(target: target.transferTarget)
+            if let transferTarget = target.transferTarget {
+                LedgerImportView(target: transferTarget)
+            } else {
+                LedgerLocalImportView()
+            }
         }
         .alert(
             L10n.string("ledgers.delete", defaultValue: "Delete"),
@@ -265,7 +303,20 @@ struct LedgersView: View {
             Button(L10n.string("common.cancel", defaultValue: "Cancel"), role: .cancel) { ledgerPendingDelete = nil }
         } message: {
             if let ledger = ledgerPendingDelete {
-                Text(L10n.string("ledgers.deleteConfirm", defaultValue: "Delete “%@”? Its accounts, entries, and members will be permanently removed.", ledger.name))
+                // AC7.1's pinned warning rides the LOCAL branch: the delete
+                // cascades through the ledger's iCloud zone, so the ledger
+                // disappears on every signed-in device — the copy says so
+                // before the destructive tap. Cloud keeps its long-standing
+                // copy (its removal semantics are unchanged).
+                Text(
+                    ledger.isLocal
+                        ? L10n.string(
+                            "ledgers.deleteConfirm.local",
+                            defaultValue: "删除「%@」？本账本数据将从本机与 iCloud 一并移除，并在此账本登录的所有设备上消失。此操作不可逆。",
+                            ledger.name
+                        )
+                        : L10n.string("ledgers.deleteConfirm", defaultValue: "Delete “%@”? Its accounts, entries, and members will be permanently removed.", ledger.name)
+                )
             }
         }
         .alert(
@@ -341,6 +392,13 @@ struct LedgersView: View {
                 }
                 Text(ledger.name)
                     .font(.body.weight(.medium))
+                if ledger.isLocal {
+                    // AC1.1's marker: local ledgers are distinguishable at
+                    // a glance from cloud ledgers — including the same-named
+                    // pair (a synced-in ledger from another device or a
+                    // pre-uninstall install must never read as a duplicate).
+                    BadgeView(text: L10n.string("ledgers.local", defaultValue: "本地"), color: .blue)
+                }
                 if ledger.shared {
                     BadgeView(text: L10n.string("ledgers.shared", defaultValue: "Shared"), outlined: true)
                 }
@@ -502,12 +560,18 @@ struct LedgersView: View {
         }
     }
 
-    /// Export reads only, so it rides the same editor floor as posting an
-    /// entry and works on an archived ledger too.
+    /// Export routes by storage (T3.4): a local ledger's backup is built
+    /// locally (the server doesn't know it); a cloud ledger keeps the
+    /// server export. Both read-only — archived ledgers export too.
     private func exportAction(_ ledger: QianlaiLedger) -> some View {
         Button {
-            transferStore.resetExport()
-            exportingLedger = ledger
+            if ledger.isLocal {
+                localTransfer.resetExport()
+                localExportingLedger = ledger
+            } else {
+                transferStore.resetExport()
+                exportingLedger = ledger
+            }
         } label: {
             Label(
                 L10n.string("transfer.export.title", defaultValue: "Export Ledger"),
@@ -517,8 +581,26 @@ struct LedgersView: View {
         .tint(.blue)
     }
 
+    /// The upgrade entry (T3.2) — the local ledger's one server-facing
+    /// surface: visible always on local rows, the sheet walks the
+    /// login-first gate itself (AC9.3).
+    private func upgradeAction(_ ledger: QianlaiLedger) -> some View {
+        Button {
+            localTransfer.resetUpgrade()
+            upgradingLedger = ledger
+        } label: {
+            Label(
+                L10n.string("localTransfer.upgrade.title", defaultValue: "升级为云账本"),
+                systemImage: "icloud.and.arrow.up"
+            )
+        }
+        .tint(.indigo)
+    }
+
     /// Merging an import writes entries into this ledger, so it needs what
-    /// posting does — an active ledger the user edits.
+    /// posting does — an active ledger the user edits. Server merge can
+    /// only land on a CLOUD ledger (a local one doesn't exist server-side),
+    /// so the action hides on local rows (C7's canUseServerTransfer).
     private func importIntoAction(_ ledger: QianlaiLedger) -> some View {
         Button {
             transferStore.resetImport()
@@ -554,7 +636,11 @@ struct LedgersView: View {
         if LedgerPolicy.canExportLedger(ledger.myRole) {
             exportAction(ledger)
         }
-        if LedgerPolicy.canImportInto(role: ledger.myRole, ledgerActive: ledger.isActive) {
+        // The upgrade entry rides the local row only (T3.2).
+        if ledger.isLocal {
+            upgradeAction(ledger)
+        }
+        if !ledger.isLocal, LedgerPolicy.canImportInto(role: ledger.myRole, ledgerActive: ledger.isActive) {
             importIntoAction(ledger)
         }
         if LedgerPolicy.isOwner(ledger.myRole) {
@@ -606,10 +692,23 @@ struct LedgerFormView: View {
     @State private var name = ""
     @State private var description = ""
     @State private var currency = "CNY"
+    /// The ledger's storage class — chosen once at creation, immutable
+    /// after (the migration path is the upgrade flow, not a form field).
+    @State private var storage: LedgerStorage = .cloud
     @State private var nameError: String?
     @State private var isSaving = false
 
     private let currencies = ["CNY", "USD", "EUR", "JPY", "GBP", "HKD", "TWD", "SGD", "KRW", "AUD", "CAD", "CHF"]
+
+    /// `initialStorage` presets the type picker for callers that already
+    /// know the intent — the signed-out home's「创建本地账本」entry (AC9.5)
+    /// opens the form with Local preselected; every other entry point
+    /// keeps the cloud default. Only applies to the create form (editing
+    /// never shows the picker at all).
+    init(ledger: QianlaiLedger?, initialStorage: LedgerStorage = .cloud) {
+        self.ledger = ledger
+        _storage = State(initialValue: initialStorage)
+    }
 
     var body: some View {
         Form {
@@ -632,6 +731,9 @@ struct LedgerFormView: View {
                 if ledger == nil {
                     Text(L10n.string("ledgers.createFooter", defaultValue: "A starter chart of accounts is seeded automatically."))
                 }
+            }
+            if ledger == nil {
+                storageSection
             }
         }
         .navigationTitle(Text(ledger != nil ? L10n.string("ledgers.edit", defaultValue: "Edit Ledger") : L10n.string("ledgers.create", defaultValue: "Create Ledger")))
@@ -657,6 +759,36 @@ struct LedgerFormView: View {
         }
     }
 
+    /// The storage picker (F1/AC1.4's control): cloud by default (current
+    /// behavior untouched), local with the offline hint. The footer copy
+    /// names each class's data home — the one wording AC1.4 pins.
+    private var storageSection: some View {
+        Section {
+            Picker(
+                L10n.string("ledgers.storage", defaultValue: "Ledger Type"),
+                selection: $storage
+            ) {
+                Text(L10n.string("ledgers.storage.cloud", defaultValue: "Cloud")).tag(LedgerStorage.cloud)
+                Text(L10n.string("ledgers.storage.local", defaultValue: "Local")).tag(LedgerStorage.local)
+            }
+            .pickerStyle(.inline)
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets())
+        } header: {
+            Text(L10n.string("ledgers.storage.section", defaultValue: "Data Stored"))
+        } footer: {
+            Text(storage == .local
+                ? L10n.string(
+                    "ledgers.storage.localHint",
+                    defaultValue: "数据存本机 + iCloud，离线可用，仅自己可见。"
+                )
+                : L10n.string(
+                    "ledgers.storage.cloudHint",
+                    defaultValue: "数据存服务端，可多人共享，需要联网。"
+                ))
+        }
+    }
+
     private func save() async {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -679,7 +811,8 @@ struct LedgerFormView: View {
                 try await ledgerStore.create(
                     name: trimmed,
                     description: description.isEmpty ? nil : description,
-                    currency: currency
+                    currency: currency,
+                    storage: storage
                 )
                 toast.show(L10n.string("ledgers.createSuccess", defaultValue: "Ledger created"))
             }
@@ -690,6 +823,7 @@ struct LedgerFormView: View {
     }
 }
 
+#if os(iOS)
 /// Join someone else's ledger by scanning their invite QR — the scanner
 /// is the whole surface. Nothing is shown for a recognized payload; the
 /// join request fires immediately (the scan itself is the confirmation).
@@ -801,3 +935,5 @@ struct JoinLedgerScanView: View {
         }
     }
 }
+
+#endif

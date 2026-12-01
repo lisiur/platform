@@ -31,6 +31,22 @@ final class MemberStore {
         self.ledgerId = ledgerId
         isLoading = true
         defer { isLoading = false }
+        // Local branch (C7/C3): a local ledger's roster is the install
+        // identity alone — no cloud call, no error state.
+        if LocalStoreGateway.shared.isLocal(ledgerId) {
+            let me = LocalIdentity.userId
+            members = [LedgerMember(
+                id: "local-member",
+                ledgerId: ledgerId,
+                userId: me,
+                role: .owner,
+                createdAt: .distantPast,
+                user: LocalIdentity.userRef()
+            )]
+            isOwner = true
+            loadError = nil
+            return
+        }
         do {
             let response: MembersResponse = try await client.request(
                 "GET",

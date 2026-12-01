@@ -9,6 +9,13 @@ import SwiftUI
 
 @main
 struct QianlaiApp: App {
+    #if os(iOS)
+    // APNs registration + push→engine forwarding (CKSyncEngine's
+    // push-driven fetch; see PushNotificationDelegate.swift).
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    #else
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    #endif
     @Environment(\.scenePhase) private var scenePhase
     @State private var authManager: AuthManager
     @State private var ledgerStore: LedgerStore
@@ -18,6 +25,7 @@ struct QianlaiApp: App {
     @State private var projectStore = ProjectStore()
     @State private var preferenceStore = PreferenceStore()
     @State private var transferStore = LedgerTransferStore()
+    @State private var localTransferStore = LocalTransferStore()
     @State private var backgroundSettings = BackgroundSettings()
     @State private var appearanceSettings = AppearanceSettings()
     @State private var accentSettings = AccentSettings()
@@ -48,6 +56,12 @@ struct QianlaiApp: App {
         // the controller its root observes is injected onto the root view.
         appLockShield = AppLockShieldWindow(appLock: appLock)
         #endif
+        // The local-ledger stack opens here — BEFORE any view body runs —
+        // so the routing registry is correct for the very first store call.
+        // (Activating in the startup task left a window where early view
+        // mounts routed the LOCAL ledger's endpoints to the cloud; the
+        // database open is one small file open, negligible in init.)
+        LocalStoreGateway.shared.activate()
     }
 
     var body: some Scene {
@@ -113,19 +127,22 @@ struct QianlaiApp: App {
                     RangeCardDemo()
                 } else if ProcessInfo.processInfo.hasLaunchFlag("--ui-demo-drill-toolbar") {
                     DrillToolbarDemo()
-                } else if authManager.isLoggedIn {
-                    // First-login guide: self-registered users (flag still
-                    // set) see onboarding instead of the main tabs.
-                    if authManager.isOnboardingPending {
-                        OnboardingView()
-                    } else {
-                        ContentView()
-                    }
                 } else if authManager.isRestoringSession {
+                    // Session restore spinner — the brief state between a
+                    // cold launch and the cached/validated session landing.
+                    // The main UI no longer gates on LOGIN (F9): local
+                    // ledgers work signed out, so after restore the app
+                    // always reaches ContentView; the login form lives on
+                    // the profile tab instead of owning the root.
                     ProgressView()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if authManager.isLoggedIn, authManager.isOnboardingPending {
+                    // First-login guide: self-registered users (flag still
+                    // set) see onboarding instead of the main tabs — the
+                    // one branch that still keys on login.
+                    OnboardingView()
                 } else {
-                    LoginView()
+                    ContentView()
                 }
             }
             .environment(authManager)
@@ -136,6 +153,7 @@ struct QianlaiApp: App {
             .environment(projectStore)
             .environment(preferenceStore)
             .environment(transferStore)
+            .environment(localTransferStore)
             .environment(backgroundSettings)
             .environment(appearanceSettings)
             .environment(accentSettings)
@@ -184,8 +202,7 @@ struct QianlaiApp: App {
                 appLock.handleSceneChange(
                     phase,
                     lockEnabled: privacySettings.appLockEnabled,
-                    curtainEnabled: privacySettings.hideAmounts,
-                    isLoggedIn: authManager.isLoggedIn
+                    curtainEnabled: privacySettings.hideAmounts
                 )
             }
             #if os(macOS)
@@ -196,29 +213,42 @@ struct QianlaiApp: App {
                 // render branch for why.
                 if !ProcessInfo.processInfo.isTabShellDemo {
                     await authManager.restoreSession()
+                    // The gateway activated in init (registry correct from
+                    // the first view mount); activate() is idempotent, this
+                    // call just re-affirms for the task path.
+                    LocalStoreGateway.shared.activate()
+                    // The sync engine rides the same database — iCloud
+                    // availability governs only the sync, never the
+                    // local read/write paths (Q2③).
+                    if let database = LocalStoreGateway.shared.database {
+                        WidgetSyncReloadHook.reload = { WidgetSync.reloadTimelines() }
+                        CloudSyncEngine.shared.activate(database: database)
+                    }
                     // Cold launch starts already active — no scene
                     // transition will fire — so a restored session arms
                     // the app lock itself. The screenshot flag arms the
                     // shield without evaluating, keeping it up for the
-                    // capture.
+                    // capture. The lock no longer keys on login (F9):
+                    // 隐私兜底 must hold signed out too.
                     if ProcessInfo.processInfo.hasLaunchFlag("--privacy-locked") {
                         appLock.lockForScreenshots()
                     } else if ProcessInfo.processInfo.hasLaunchFlag("--privacy-curtain") {
                         appLock.curtainForScreenshots()
-                    } else if authManager.isLoggedIn, privacySettings.appLockEnabled {
+                    } else if privacySettings.appLockEnabled {
                         appLock.lockAtLaunch()
                     }
                 }
             }
             .task(id: authManager.isLoggedIn) {
-                // Ledgers load once per login; the switcher and views refresh
-                // from there. Preferences load alongside — the tab bar
-                // renders the cached arrangement instantly and the fetch
-                // only corrects it when the config changed elsewhere.
-                if authManager.isLoggedIn {
-                    await ledgerStore.load()
-                    await preferenceStore.load()
-                }
+                // Ledgers load once per session boundary (login/logout) —
+                // and at launch regardless of login state: local ledgers
+                // list signed-out (F9), the cloud fetch inside skips
+                // itself without a session token. Preferences load
+                // alongside — the tab bar renders the cached arrangement
+                // instantly and the fetch only corrects it when the
+                // config changed elsewhere.
+                await ledgerStore.load()
+                await preferenceStore.load()
             }
         }
         #if os(macOS)
@@ -374,7 +404,7 @@ private struct WallpaperDemoPage: View {
         .appBackgroundSink()
         .navigationTitle(Text(title))
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .platformTopBarTrailing) {
                 Button {
                 } label: {
                     Image(systemName: "plus")

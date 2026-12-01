@@ -5,6 +5,7 @@
 //  Created by Lisiur Day on 2026/8/26.
 //
 
+import Combine
 import Foundation
 import Observation
 
@@ -72,6 +73,7 @@ final class ProjectStore {
         // deleted while away is dropped by `performLoad`'s validation on
         // the active ledger's first load.
         selectedProjectId = defaults.string(forKey: Self.selectedProjectKey)
+        observeLocalDataChanges()
     }
 
     var selectedProject: QianlaiProject? {
@@ -83,6 +85,22 @@ final class ProjectStore {
     /// mounting views (the toolbar rebuilds on every dashboard branch flip,
     /// restarting its tasks) used to fire this several times per page open.
     /// Mutations and pull-to-refresh pass `force: true`.
+    /// 无感拉取: fetched changes for the loaded ledger → re-read projects.
+    private var localDataChangeCancellable: AnyCancellable?
+
+    private func observeLocalDataChanges() {
+        localDataChangeCancellable = LocalDataChangeCenter.publisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let self else { return }
+                let changeLedgerId = notification.userInfo?[LocalDataChangeCenter.ledgerIdKey] as? String
+                Task { @MainActor in
+                    guard let changeLedgerId, self.projectsByLedger[changeLedgerId] != nil else { return }
+                    await self.load(ledgerId: changeLedgerId, force: true)
+                }
+            }
+    }
+
     func load(ledgerId: String, force: Bool = false) async {
         if !force, resolvedLedgerIds.contains(ledgerId) {
             projects = projectsByLedger[ledgerId] ?? []
@@ -189,6 +207,11 @@ final class ProjectStore {
     }
 
     private func fetch(ledgerId: String) async throws -> [QianlaiProject] {
+        // Local branch (C3): the project list reads from the on-device store.
+        if LocalStoreGateway.shared.isLocal(ledgerId),
+           let reportRepository = LocalStoreGateway.shared.reportRepository {
+            return try await reportRepository.projects(ledgerId: ledgerId)
+        }
         let response: ProjectsResponse = try await client.request(
             "GET",
             "bookkeeping/ledgers/\(ledgerId)/projects"
@@ -262,6 +285,16 @@ final class ProjectStore {
     private func mirrorScopedProject(matchingLedger: String? = nil) {
         guard let activeLedgerId = WidgetDataStore.loadAppActiveLedgerId() else { return }
         if let matchingLedger, matchingLedger != activeLedgerId { return }
+        // A LOCAL active ledger claims no widget scope (T4.1/AC4.3): the
+        // summary widget can only fetch project statements from the server,
+        // and a local ledger has no server resource — mirroring its project
+        // would send the widget into a fetch that can never succeed. The
+        // scope stays nil, so the widgets present the ledger itself.
+        if WidgetDataStore.loadActiveLedger()?.isLocal == true {
+            WidgetDataStore.saveScopedProject(nil)
+            WidgetSync.reloadTimelines()
+            return
+        }
         let isGuestLedger = WidgetDataStore.loadAppActiveLedgerIsGuest()
         let project = scopedProject(in: activeLedgerId, isGuestLedger: isGuestLedger)
         WidgetDataStore.saveScopedProject(
@@ -271,7 +304,6 @@ final class ProjectStore {
     }
 
     func loadReport(ledgerId: String, projectId: String) async {
-        let path = "bookkeeping/ledgers/\(ledgerId)/projects/\(projectId)/report"
         let key = Self.reportKey(ledgerId: ledgerId, projectId: projectId)
         // A cold project page paints its cached report first; the fetch
         // below silently corrects it. Only nil is filled — a published
@@ -280,6 +312,50 @@ final class ProjectStore {
            let cached: ProjectReport = Self.cache.read(key: key, as: ProjectReport.self) {
             report = cached
         }
+        // Local branch (C3): the report computes from the on-device store.
+        if LocalStoreGateway.shared.isLocal(ledgerId),
+           let reportRepository = LocalStoreGateway.shared.reportRepository {
+            let requestID = UUID()
+            reportRequestID = requestID
+            reportLoadTask?.cancel()
+            let task = Task(priority: .userInitiated) { () -> Result<ProjectReport, Error> in
+                do {
+                    return .success(try await reportRepository.projectReport(ledgerId: ledgerId, projectId: projectId))
+                } catch {
+                    return .failure(error)
+                }
+            }
+            reportLoadTask = task
+            let result = await task.value
+            guard reportRequestID == requestID else { return }
+            switch result {
+            case .success(let loaded):
+                report = loaded
+                Self.cache.write(key: key, payload: loaded)
+                // Keep the summary widget's project-mode fallback fresh —
+                // the same duty the cloud path performs.
+                if WidgetDataStore.loadScopedProject()?.id == loaded.project.id {
+                    WidgetDataStore.saveProjectSnapshot(
+                        WidgetProjectSnapshot(
+                            project: WidgetScopedProject(
+                                id: loaded.project.id,
+                                ledgerId: loaded.project.ledgerId,
+                                name: loaded.project.name
+                            ),
+                            report: loaded
+                        )
+                    )
+                    WidgetSync.reloadTimelines()
+                }
+            case .failure(let error):
+                if Self.isCancellation(error) {
+                    return
+                }
+                report = nil
+            }
+            return
+        }
+        let path = "bookkeeping/ledgers/\(ledgerId)/projects/\(projectId)/report"
         let requestID = UUID()
         reportRequestID = requestID
         reportLoadTask?.cancel()
@@ -341,6 +417,15 @@ final class ProjectStore {
         startDate: Date?,
         endDate: Date?
     ) async throws {
+        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) {
+            _ = try await write.createProject(
+                ledgerId: ledgerId, creatorId: LocalIdentity.userId,
+                name: name, description: description,
+                startDate: startDate, endDate: endDate
+            )
+            await load(ledgerId: ledgerId, force: true)
+            return
+        }
         _ = try await client.send(
             "POST",
             "bookkeeping/ledgers/\(ledgerId)/projects",
@@ -362,6 +447,15 @@ final class ProjectStore {
         startDate: Date?,
         endDate: Date?
     ) async throws {
+        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) {
+            try await write.updateProject(
+                ledgerId: ledgerId, projectId: project.id,
+                name: name, description: description, status: nil,
+                startDate: startDate, endDate: endDate
+            )
+            await load(ledgerId: ledgerId, force: true)
+            return
+        }
         _ = try await client.send(
             "PATCH",
             "bookkeeping/ledgers/\(ledgerId)/projects/\(project.id)",
@@ -378,6 +472,16 @@ final class ProjectStore {
     }
 
     func setStatus(ledgerId: String, _ project: QianlaiProject, active: Bool) async throws {
+        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) {
+            try await write.updateProject(
+                ledgerId: ledgerId, projectId: project.id,
+                name: nil, description: nil,
+                status: active ? "active" : "archived",
+                startDate: nil, endDate: nil
+            )
+            await load(ledgerId: ledgerId, force: true)
+            return
+        }
         _ = try await client.send(
             "PATCH",
             "bookkeeping/ledgers/\(ledgerId)/projects/\(project.id)",
@@ -394,6 +498,14 @@ final class ProjectStore {
     }
 
     func delete(ledgerId: String, _ project: QianlaiProject) async throws {
+        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) {
+            try await write.deleteProject(ledgerId: ledgerId, projectId: project.id)
+            if selectedProjectId == project.id {
+                setSelectedProjectId(nil)
+            }
+            await load(ledgerId: ledgerId, force: true)
+            return
+        }
         _ = try await client.send(
             "DELETE",
             "bookkeeping/ledgers/\(ledgerId)/projects/\(project.id)"
@@ -407,6 +519,11 @@ final class ProjectStore {
     // MARK: - Members
 
     func addMember(ledgerId: String, projectId: String, userId: String) async throws {
+        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) {
+            try await write.addProjectMember(ledgerId: ledgerId, projectId: projectId, userId: userId)
+            await load(ledgerId: ledgerId, force: true)
+            return
+        }
         _ = try await client.send(
             "POST",
             "bookkeeping/ledgers/\(ledgerId)/projects/\(projectId)/members",
@@ -416,6 +533,11 @@ final class ProjectStore {
     }
 
     func removeMember(ledgerId: String, projectId: String, userId: String) async throws {
+        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) {
+            try await write.removeProjectMember(ledgerId: ledgerId, projectId: projectId, userId: userId)
+            await load(ledgerId: ledgerId, force: true)
+            return
+        }
         _ = try await client.send(
             "DELETE",
             "bookkeeping/ledgers/\(ledgerId)/projects/\(projectId)/members/\(userId)"

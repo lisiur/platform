@@ -5,6 +5,7 @@
 //  Created by Lisiur Day on 2026/8/26.
 //
 
+import Combine
 import Foundation
 import Observation
 
@@ -13,6 +14,12 @@ import Observation
 @MainActor
 @Observable
 final class RealAccountStore {
+    /// 无感拉取 (ISSUE-141): the sync engine's fetched-apply notification.
+    private var localDataChangeCancellable: AnyCancellable?
+
+    init() {
+        observeLocalDataChanges()
+    }
     let client = APIClient.shared
 
     private(set) var realAccounts: [RealAccount] = []
@@ -20,9 +27,34 @@ final class RealAccountStore {
     private(set) var isLoading = false
     private(set) var loadError: String?
 
+    /// 无感拉取: any fetched batch → re-read real accounts (they resolve
+    /// against the active local ledger's pockets).
+    private func observeLocalDataChanges() {
+        localDataChangeCancellable = LocalDataChangeCenter.publisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    await self?.load()
+                }
+            }
+    }
+
     func load() async {
         isLoading = true
         defer { isLoading = false }
+        // Local branch (C3): the owner's real accounts resolve from the
+        // on-device store against the active local ledger's pockets.
+        if let active = LocalStoreGateway.shared.ledgerIdForRealAccounts(),
+           let reportRepository = LocalStoreGateway.shared.reportRepository {
+            let result = try? await reportRepository.realAccounts(
+                ownerId: LocalIdentity.userId,
+                ledgerId: active
+            )
+            realAccounts = result?.accounts ?? []
+            totals = result?.totals ?? RealAccountTotals(assets: 0, liabilities: 0, netWorth: 0)
+            loadError = nil
+            return
+        }
         do {
             let response: RealAccountsResponse = try await client.request(
                 "GET",
@@ -42,6 +74,13 @@ final class RealAccountStore {
         icon: String?,
         meta: [String: JSONValue]?
     ) async throws {
+        if let write = LocalStoreGateway.shared.realAccountWrite() {
+            _ = try await write.createRealAccount(
+                ownerId: LocalIdentity.userId, name: name, type: type, icon: icon, meta: meta
+            )
+            await load()
+            return
+        }
         _ = try await client.send(
             "POST",
             "bookkeeping/real-accounts",
@@ -56,6 +95,13 @@ final class RealAccountStore {
         icon: String?,
         meta: [String: JSONValue]?
     ) async throws {
+        if let write = LocalStoreGateway.shared.realAccountWrite() {
+            try await write.updateRealAccount(
+                id: real.id, name: name, status: nil, icon: icon, meta: meta
+            )
+            await load()
+            return
+        }
         _ = try await client.send(
             "PATCH",
             "bookkeeping/real-accounts/\(real.id)",
@@ -66,6 +112,11 @@ final class RealAccountStore {
 
     func archiveToggle(_ real: RealAccount) async throws {
         let status = real.isArchived ? "active" : "archived"
+        if let write = LocalStoreGateway.shared.realAccountWrite() {
+            try await write.updateRealAccount(id: real.id, name: nil, status: status, icon: nil, meta: nil)
+            await load()
+            return
+        }
         _ = try await client.send(
             "PATCH",
             "bookkeeping/real-accounts/\(real.id)",
@@ -75,6 +126,11 @@ final class RealAccountStore {
     }
 
     func delete(_ real: RealAccount) async throws {
+        if let write = LocalStoreGateway.shared.realAccountWrite() {
+            try await write.deleteRealAccount(id: real.id)
+            await load()
+            return
+        }
         _ = try await client.send(
             "DELETE",
             "bookkeeping/real-accounts/\(real.id)"

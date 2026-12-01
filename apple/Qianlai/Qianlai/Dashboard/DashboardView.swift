@@ -29,8 +29,14 @@ struct DashboardView: View {
     @Environment(LedgerStore.self) private var ledgerStore
     @Environment(ProjectStore.self) private var projectStore
     @Environment(ReportStore.self) private var store
+    @Environment(AuthManager.self) private var authManager
     @Environment(\.locale) private var locale
     @State private var isShowingLedgerForm = false
+    /// The storage class the empty state's create entry presets the form
+    /// with — the signed-out「创建本地账本」entry opens with Local picked
+    /// (AC9.5); nil keeps the form's cloud default. Read at presentation.
+    @State private var emptyStateFormStorage: LedgerStorage?
+    @State private var isShowingSignIn = false
     @State private var isShowingJoin = false
     @State private var isShowingLedgerManager = false
     /// Push flag for the month view page (the toolbar calendar button) —
@@ -43,6 +49,11 @@ struct DashboardView: View {
     /// card's trigger line) — page-owned for the same lazy-container
     /// contract.
     @State private var isShowingCategoryDetail = false
+    /// The local ledger's sync diagnostics (the sync banner's tap target)
+    /// — page-owned like the two above: the banner sits in the entry
+    /// list's lazy topContent row, where a navigationDestination would be
+    /// ignored.
+    @State private var isShowingSyncDiagnostics = false
     /// The stats component's payloads (overview, daily, categories), one
     /// windowed store for this surface. Caller-owned so the page's
     /// pull-to-refresh reloads the same store the cards read. Seeded at
@@ -209,31 +220,7 @@ struct DashboardView: View {
                     dashboardSummary(ledger)
                 }
             } else {
-                VStack(spacing: 28) {
-                    EmptyStateView(
-                        message: L10n.string("dashboard.selectLedger", defaultValue: "Select a ledger to get started"),
-                        systemImage: "text.book.closed"
-                    )
-                    VStack(spacing: 24) {
-                        Button {
-                            isShowingLedgerForm = true
-                        } label: {
-                            Label(
-                                L10n.string("ledgers.create", defaultValue: "Create Ledger"),
-                                systemImage: "plus"
-                            )
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        Button {
-                            isShowingJoin = true
-                        } label: {
-                            Label(L10n.string("dashboard.joinViaQrcode", defaultValue: "Join via qrcode"), systemImage: "qrcode")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.large)
-                    }
-                }
+                emptyLedgerState
             }
         }
         // Large title like the assets page's, not the tab-chrome inline
@@ -253,10 +240,10 @@ struct DashboardView: View {
         )
         .toolbar {
             #if os(iOS)
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItem(placement: .platformTopBarLeading) {
                 LedgerSwitcherMenu(isShowingManage: $isShowingLedgerManager, iconOnly: true)
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .platformTopBarTrailing) {
                 calendarStatsGroup
             }
             #else
@@ -281,6 +268,9 @@ struct DashboardView: View {
         // breakdown is reached from the monthly page's entry row.
         .navigationDestination(isPresented: $isShowingMonthBudgetDetail) {
             MonthlyBudgetDetailView()
+        }
+        .navigationDestination(isPresented: $isShowingSyncDiagnostics) {
+            SyncDiagnosticsView()
         }
         .navigationDestination(isPresented: $isShowingCategoryDetail) {
             CategoryBudgetDetailView()
@@ -414,12 +404,19 @@ struct DashboardView: View {
         }
         .sheet(isPresented: $isShowingLedgerForm) {
             NavigationStack {
-                LedgerFormView(ledger: nil)
+                LedgerFormView(ledger: nil, initialStorage: emptyStateFormStorage ?? .cloud)
             }
         }
+        .sheet(isPresented: $isShowingSignIn) {
+            NavigationStack {
+                LoginView()
+            }
+        }
+        #if os(iOS)
         .sheet(isPresented: $isShowingJoin) {
             JoinLedgerScanView()
         }
+        #endif
         // Presented here instead of from the switcher's toolbar menu: a
         // sheet attached inside `ToolbarItem` content is cancelled when the
         // toolbar rebuilds mid-presentation — with no active ledger, the
@@ -573,6 +570,80 @@ struct DashboardView: View {
         AppDates.monthWindow()
     }
 
+    /// The no-ledger landing (AC9.5). Signed out (C7 gate): the trio —
+    /// create a LOCAL ledger with no account (F9, prominent), the cloud
+    /// path through login, and the footnote naming the difference; the
+    /// join-by-qrcode entry hides (it needs an account). Signed in, the
+    /// long-standing create/join pair stands. The exact presentation is
+    /// human-acceptance scope.
+    private var emptyLedgerState: some View {
+        let capabilities = LedgerCapabilityGate.capabilities(
+            isLoggedIn: authManager.isLoggedIn,
+            ledger: ledgerStore.activeLedger
+        )
+        return VStack(spacing: 28) {
+            EmptyStateView(
+                message: L10n.string("dashboard.selectLedger", defaultValue: "Select a ledger to get started"),
+                systemImage: "text.book.closed"
+            )
+            VStack(spacing: 24) {
+                if capabilities.showsSignedOutEmptyState {
+                    Button {
+                        emptyStateFormStorage = .local
+                        isShowingLedgerForm = true
+                    } label: {
+                        Label(
+                            L10n.string("dashboard.createLocal", defaultValue: "创建本地账本"),
+                            systemImage: "text.book.closed.fill"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    Button {
+                        emptyStateFormStorage = nil
+                        isShowingSignIn = true
+                    } label: {
+                        Label(
+                            L10n.string("dashboard.signInForCloud", defaultValue: "登录后创建云账本"),
+                            systemImage: "person.crop.circle.badge.plus"
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    Text(L10n.string(
+                        "dashboard.signedOutHint",
+                        defaultValue: "本地账本无需登录：数据存本机 + iCloud，离线可用。云账本可多人共享，需登录。"
+                    ))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                } else {
+                    Button {
+                        emptyStateFormStorage = nil
+                        isShowingLedgerForm = true
+                    } label: {
+                        Label(
+                            L10n.string("ledgers.create", defaultValue: "Create Ledger"),
+                            systemImage: "plus"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    Button {
+                        #if os(iOS)
+                        isShowingJoin = true
+                        #endif
+                    } label: {
+                        Label(L10n.string("dashboard.joinViaQrcode", defaultValue: "Join via qrcode"), systemImage: "qrcode")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                }
+            }
+        }
+    }
+
     /// The month summary above the selected month's records — the
     /// summary as one chrome-free topContent row of the shared entry
     /// list (the same composition the month view page uses), so the
@@ -623,6 +694,13 @@ struct DashboardView: View {
             title: AppDates.formatMonthTitle(.current, locale: locale),
             trailing: { headerControls }
         ) {
+            // The local ledger's sync banner (AC3.4) rides ABOVE the
+            // overview card — the in-ledger surface for iCloud-signed-out
+            // / quota / error / photos-pending. It self-hides when there
+            // is nothing to say (see its own doc comment).
+            if ledger.isLocal {
+                LocalLedgerSyncBanner(onOpen: { isShowingSyncDiagnostics = true })
+            }
             // The overview card rides directly under the month header:
             // the stats block (expense hero + income/net) is its top
             // section and renders for EVERY reader — guests included,

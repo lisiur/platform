@@ -6,9 +6,26 @@
 	<array>
 		<string>Default</string>
 	</array>
+	<key>com.apple.developer.icloud-container-identifiers</key>
+	<array>
+		<string>iCloud.top.hapaul.qianlai</string>
+	</array>
+	<key>com.apple.developer.icloud-services</key>
+	<array>
+		<string>CloudKit</string>
+	</array>
 	<key>com.apple.security.network.client</key>
 	<true/>
 	<key>com.apple.security.personal-information.location</key>
 	<true/>
+	<!-- macOS form of the push entitlement: codesign strips the iOS-form
+	     `aps-environment` key from mac signatures, leaving the app
+	     unable to register with APNs (OSStatus error 13). The mac team
+	     profile grants the com.apple.developer form (verified in the
+	     embedded profile). -->
+	<key>com.apple.developer.aps-environment</key>
+	<string>development</string>
+	<key>aps-environment</key>
+	<string>development</string>
 </dict>
 </plist>

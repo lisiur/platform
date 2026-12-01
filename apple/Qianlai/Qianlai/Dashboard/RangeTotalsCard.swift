@@ -246,6 +246,30 @@ final class RangeTotalsStore {
         self.window = window
         self.filters = filters
         hydrate(ledgerId: ledgerId, window: window, filters: filters)
+        // Local branch (C3): the year-range daily totals compute from the
+        // on-device store (local ledger ⇒ zero cloud calls).
+        if LocalStoreGateway.shared.isLocal(ledgerId),
+           let reportRepository = LocalStoreGateway.shared.reportRepository {
+            var local = LocalJournalFilter()
+            local.from = window.from
+            local.to = AppDates.localEndOfDay(window.to)
+            local.includeExcluded = false
+            let days = (try? await reportRepository.dailySummary(
+                ledgerId: ledgerId,
+                filter: local,
+                shareMode: (filters?.shareMode ?? .members) == .line ? .line : .members,
+                tzOffsetMinutes: AppDates.localTzOffsetMinutes
+            )) ?? []
+            guard self.ledgerId == ledgerId, self.window == window, self.filters == filters else { return }
+            self.days = days
+            let key = Self.snapshotKey(ledgerId: ledgerId, window: window, filters: filters)
+            Self.cache.write(key: key, payload: days)
+            Self.cache.write(
+                key: Self.lastKey,
+                payload: RangeSnapshotMeta(ledgerId: ledgerId, from: window.from, to: window.to)
+            )
+            return
+        }
         let path = StatsStore.dailySummaryPath(ledgerId: ledgerId, window: window, filters: filters)
         do {
             let response: DailySummaryResponse = try await APIClient.shared.request("GET", path)

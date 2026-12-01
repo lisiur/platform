@@ -37,6 +37,72 @@ final class WidgetDataStoreTests: XCTestCase {
         XCTAssertEqual(WidgetDataStore.loadSnapshot(defaults: defaults), snapshot)
     }
 
+    // MARK: - Local key domain (T4.1 / AC4.3)
+
+    private func ledger(
+        id: String,
+        storage: LedgerStorage,
+        isDefault: Bool = false
+    ) -> QianlaiLedger {
+        QianlaiLedger(
+            id: id, ownerId: "u1", name: id, description: nil,
+            currency: "CNY", status: "active", isDefault: isDefault,
+            createdAt: Date(), updatedAt: Date(), myRole: .owner,
+            membersCount: 1, shared: false, storage: storage
+        )
+    }
+
+    /// A LOCAL active ledger reads the `local.` key domain only: a stale
+    /// cloud-domain snapshot for a different ledger must never resurface
+    /// after a switch (the stale-snap-back guard the read side pins).
+    func testLoadSnapshotLocalActiveReadsLocalDomainOnly() {
+        let local = ledger(id: "local-1", storage: .local, isDefault: true)
+        WidgetDataStore.saveActiveLedger(local, defaults: defaults)
+        WidgetDataStore.saveActiveLedgerId(local.id, defaults: defaults)
+
+        // Only the cloud key holds data: the local ledger must not wear it.
+        WidgetDataStore.saveSnapshot(sampleSnapshot(ledgerId: "old-cloud"), defaults: defaults)
+        XCTAssertNil(WidgetDataStore.loadSnapshot(defaults: defaults))
+
+        // The local-domain snapshot for THIS ledger is the one that reads.
+        let localSnapshot = sampleSnapshot(ledgerId: local.id)
+        WidgetDataStore.saveLocalSnapshot(localSnapshot, defaults: defaults)
+        XCTAssertEqual(WidgetDataStore.loadSnapshot(defaults: defaults), localSnapshot)
+    }
+
+    /// A cloud active ledger ignores the local domain symmetrically —
+    /// and a local-domain snapshot whose id doesn't match the active
+    /// ledger (upgraded or deleted away) never renders.
+    func testLoadSnapshotCloudActiveIgnoresLocalDomainAndStaleIds() {
+        let cloud = ledger(id: "cloud-1", storage: .cloud, isDefault: true)
+        WidgetDataStore.saveActiveLedger(cloud, defaults: defaults)
+        WidgetDataStore.saveActiveLedgerId(cloud.id, defaults: defaults)
+
+        let localSnapshot = sampleSnapshot(ledgerId: "local-1")
+        WidgetDataStore.saveLocalSnapshot(localSnapshot, defaults: defaults)
+        XCTAssertNil(WidgetDataStore.loadSnapshot(defaults: defaults), "cloud active must not read the local domain")
+
+        WidgetDataStore.saveSnapshot(sampleSnapshot(ledgerId: cloud.id), defaults: defaults)
+        XCTAssertEqual(WidgetDataStore.loadSnapshot(defaults: defaults)?.ledgerId, cloud.id)
+
+        // The local domain keeps its row, but a mismatched id never renders.
+        WidgetDataStore.saveActiveLedger(ledger(id: "local-2", storage: .local, isDefault: true), defaults: defaults)
+        WidgetDataStore.saveActiveLedgerId("local-2", defaults: defaults)
+        XCTAssertNil(WidgetDataStore.loadSnapshot(defaults: defaults), "stale local snapshot for another ledger id")
+    }
+
+    /// After the upgrade path flips the active ledger to the new cloud
+    /// ledger, the leftover local-domain snapshot cannot render under the
+    /// new ledger's name — the id guard is what keeps the widget honest
+    /// until the next cloud publish overwrites the cloud key.
+    func testUpgradedLedgerSnapshotCannotResurface() {
+        let upgraded = ledger(id: "upgraded", storage: .cloud, isDefault: true)
+        WidgetDataStore.saveActiveLedger(upgraded, defaults: defaults)
+        WidgetDataStore.saveActiveLedgerId(upgraded.id, defaults: defaults)
+        WidgetDataStore.saveLocalSnapshot(sampleSnapshot(ledgerId: "upgraded"), defaults: defaults)
+        XCTAssertNil(WidgetDataStore.loadSnapshot(defaults: defaults))
+    }
+
     func testActiveLedgerRoundtripAndClear() {
         let ledger = QianlaiLedger(
             id: "l1", ownerId: "u1", name: "现金账本", description: nil,

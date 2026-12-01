@@ -5,6 +5,7 @@
 //  Created by Lisiur Day on 2026/9/19.
 //
 
+import Combine
 import Foundation
 import Observation
 
@@ -185,7 +186,12 @@ final class StatsStore {
     /// page) and the tests. Their cold hydrate runs in the task-driven
     /// `load`, one frame or more after first render; a push transition
     /// covers that gap.
-    init() {}
+    /// 无感拉取 (ISSUE-141): the sync engine's fetched-apply notification.
+    private var localDataChangeCancellable: AnyCancellable?
+
+    init() {
+        observeLocalDataChanges()
+    }
 
     /// The dashboard's cold-start seed — rehydrates at STORE CREATION,
     /// before any view renders, so the launch tab's stat block never
@@ -206,6 +212,7 @@ final class StatsStore {
     /// one the first frame carries that ledger's figures until the fetch
     /// corrects — the same fetch-always-follows rule as every cache seed.
     init(seedLastLedger: Bool, window: MonthWindow, filters: StatsFilters?) {
+        observeLocalDataChanges()
         guard seedLastLedger,
               let meta: LastStatsMeta = Self.cache.read(key: Self.lastKey, as: LastStatsMeta.self)
         else { return }
@@ -367,6 +374,24 @@ final class StatsStore {
         Self.cache.write(key: Self.lastKey, payload: LastStatsMeta(ledgerId: ledgerId))
     }
 
+    /// 无感拉取: fetched changes for the aimed ledger → re-run the three
+    /// fetches (the engine landed new content for this ledger).
+    private func observeLocalDataChanges() {
+        localDataChangeCancellable = LocalDataChangeCenter.publisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let self else { return }
+                let changeLedgerId = notification.userInfo?[LocalDataChangeCenter.ledgerIdKey] as? String
+                Task { @MainActor in
+                    guard let current = self.ledgerId, current == changeLedgerId,
+                          let aimedWindow = self.window else { return }
+                    await self.load(
+                        ledgerId: current, window: aimedWindow, filters: self.filters
+                    )
+                }
+            }
+    }
+
     /// The three fetches' shared shape. The window pairs and the caller's
     /// filters + numerator come from `baseQueryPairs` — the one place a
     /// stats query's scope is shaped (ReportPaths owns the range, so a
@@ -384,6 +409,71 @@ final class StatsStore {
         query: [(String, String?)] = [],
         publish: (P) -> Void
     ) async {
+        // Local-ledger branch (C3): the three stats payloads served from
+        // the local aggregation — same window pairs, same filter axes,
+        // same numerator rule. The stats endpoints speak the activity set
+        // (includeExcluded=false, the server's route default).
+        if LocalStoreGateway.shared.isLocal(ledgerId),
+           let reportRepository = LocalStoreGateway.shared.reportRepository {
+            var local = LocalJournalFilter()
+            local.from = window.from
+            local.to = AppDates.localEndOfDay(window.to)
+            local.includeExcluded = false
+            if let filters {
+                local.participantUserId = filters.participantUserId
+                local.projectId = filters.projectId
+                local.accountId = filters.accountId
+                local.parentAccountId = filters.parentAccountId
+                local.kind = filters.kind
+                local.budgetExcluded = filters.budgetExcluded
+                local.countsInLedger = filters.notCountedOnly == true ? false : nil
+            }
+            let shareMode: LocalReportShareMode = (filters?.shareMode ?? .members) == .line ? .line : .members
+            do {
+                let payload: P
+                switch endpoint {
+                case "dashboard":
+                    guard let dashboard = try await reportRepository.dashboard(
+                        ledgerId: ledgerId,
+                        from: window.from,
+                        to: window.to,
+                        filter: local,
+                        shareMode: shareMode,
+                        viewerUserId: LocalIdentity.userId
+                    ) as? P else { return }
+                    payload = dashboard
+                case "daily-summary":
+                    let days = try await reportRepository.dailySummary(
+                        ledgerId: ledgerId,
+                        filter: local,
+                        shareMode: shareMode,
+                        tzOffsetMinutes: AppDates.localTzOffsetMinutes
+                    )
+                    guard let response = DailySummaryResponse(days: days) as? P else { return }
+                    payload = response
+                case "category-summary":
+                    let summary = try await reportRepository.categorySummary(
+                        ledgerId: ledgerId,
+                        filter: local,
+                        shareMode: shareMode
+                    )
+                    guard let response = summary as? P else { return }
+                    payload = response
+                default:
+                    return
+                }
+                guard
+                    self.ledgerId == ledgerId,
+                    self.window == window,
+                    self.filters == filters,
+                    !Task.isCancelled
+                else { return }
+                publish(payload)
+            } catch {
+                // Keep the previous window's payload; the next reload retries.
+            }
+            return
+        }
         let path = "bookkeeping/ledgers/\(ledgerId)/reports/\(endpoint)"
             + ApiQuery.build(
                 Self.baseQueryPairs(window: window, filters: filters) + query

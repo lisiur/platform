@@ -5,6 +5,7 @@
 //  Created by Lisiur Day on 2026/8/26.
 //
 
+import Combine
 import Foundation
 import Observation
 
@@ -140,6 +141,28 @@ final class JournalStore {
     /// a single delayed reload so the list doesn't thrash mid-transition.
     private var reloadTask: Task<Void, Never>?
     private var suppressReload = false
+    /// 无感拉取 (ISSUE-141): the sync engine's fetched-apply notification.
+    private var localDataChangeCancellable: AnyCancellable?
+
+    init() {
+        observeLocalDataChanges()
+    }
+
+    /// 无感拉取: when the sync engine lands fetched changes for the
+    /// loaded ledger, re-read the list (and its sidecars) live — the mac
+    /// screen updates when iOS writes, no ledger switch needed.
+    private func observeLocalDataChanges() {
+        localDataChangeCancellable = LocalDataChangeCenter.publisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let self else { return }
+                let changeLedgerId = notification.userInfo?[LocalDataChangeCenter.ledgerIdKey] as? String
+                Task { @MainActor in
+                    guard self.ledgerId != nil, self.ledgerId == changeLedgerId else { return }
+                    await self.reloadFromStart()
+                }
+            }
+    }
 
     private func scheduleReload() {
         guard !suppressReload else { return }
@@ -264,6 +287,19 @@ final class JournalStore {
         resolvedFilters.from = from
         resolvedFilters.to = to
         if !includingSearch { resolvedFilters.q = "" }
+        // Local-ledger branch (C3): the same page contract served from the
+        // on-device repository — the cloud code below stays untouched.
+        if LocalStoreGateway.shared.isLocal(ledgerId),
+           let journalRepository = LocalStoreGateway.shared.journalRepository {
+            let result = try await journalRepository.entries(
+                ledgerId: ledgerId,
+                filter: localFilter(resolvedFilters, includeExcluded: includeExcluded),
+                sort: localSort(sort, dateAscending: dateAscending),
+                limit: limit,
+                offset: offset
+            )
+            return EntriesResponse(entries: result.entries, total: result.total)
+        }
         let query = Self.listQuery(
             filters: resolvedFilters,
             limit: limit,
@@ -276,6 +312,37 @@ final class JournalStore {
             "GET",
             "bookkeeping/ledgers/\(ledgerId)/entries" + query
         )
+    }
+
+    /// The store's live filter surface mapped onto the local query shape —
+    /// the axis set is one-to-one (C3); `notCountedOnly` rides the
+    /// countsInLedger axis exactly as its query pair does.
+    private func localFilter(_ filters: Filters, includeExcluded: Bool) -> LocalJournalFilter {
+        var local = LocalJournalFilter()
+        local.q = filters.q
+        local.from = filters.from
+        local.to = filters.to
+        local.participantUserId = filters.participantUserId
+        local.projectId = filters.projectId
+        local.accountId = filters.accountId
+        local.parentAccountId = filters.parentAccountId
+        local.accountType = filters.accountType.flatMap(AccountType.init(rawValue:))
+        local.memberUserId = filters.memberUserId
+        local.kind = filters.kind
+        local.budgetExcluded = filters.budgetExcluded
+        local.countsInLedger = filters.notCountedOnly ? false : nil
+        local.includeExcluded = includeExcluded
+        return local
+    }
+
+    /// Sort mapping: the date mode's direction comes from the extent read's
+    /// `dateAscending`, the amount modes carry their own.
+    private func localSort(_ sort: EntrySort, dateAscending: Bool) -> LocalJournalSort {
+        switch sort {
+        case .date: return dateAscending ? .dateOldestFirst : .dateNewestFirst
+        case .amountDescending: return .amountDescending
+        case .amountAscending: return .amountAscending
+        }
     }
 
     // MARK: snapshot cache
@@ -508,6 +575,18 @@ final class JournalStore {
         // Throw, never silently return: save() shows success the moment this
         // doesn't throw, so a nil-ledger no-op would fake a successful post.
         guard let ledgerId else { throw APIError.noActiveLedger }
+        // Local branch (C3/T2.2): the offline write lands through the
+        // repository's transaction (validation, entryNo counter, receipts).
+        if let write = LocalStoreGateway.shared.journalWrite(for: ledgerId) {
+            _ = try await write.createEntry(
+                ledgerId: ledgerId,
+                creatorId: LocalIdentity.userId,
+                draft: Self.localDraft(draft)
+            )
+            // Reset to page 1: the fresh entry should be visible at the top.
+            await reloadFromStart()
+            return
+        }
         _ = try await client.send(
             "POST",
             "bookkeeping/ledgers/\(ledgerId)/entries",
@@ -515,6 +594,31 @@ final class JournalStore {
         )
         // Reset to page 1: the fresh entry should be visible at the top.
         await reloadFromStart()
+    }
+
+    /// The store's `QuickEntryDraft` mapped onto the local write draft —
+    /// the field set mirrors `CreateEntryBody` one to one (C3). The
+    /// receipts' claimed ids ride as the final set (create claims staged
+    /// refs onto the new entry).
+    static func localDraft(
+        _ draft: QuickEntryDraft,
+        attachmentIds: [String]? = nil
+    ) -> LocalJournalWriteRepository.EntryDraft {
+        let trimmedMemo = draft.memo.trimmingCharacters(in: .whitespacesAndNewlines)
+        return LocalJournalWriteRepository.EntryDraft(
+            date: draft.date,
+            memo: trimmedMemo.isEmpty ? nil : trimmedMemo,
+            lines: draft.body.lines.map { ($0.accountId, $0.debit, $0.credit, $0.memo) },
+            participantUserIds: draft.participants.isEmpty ? nil : Array(draft.participants).sorted(),
+            paidByUserId: draft.paidByUserId,
+            projectId: draft.projectId,
+            countsInLedger: draft.countsInLedger,
+            excludedFromBudget: draft.excludedFromBudget,
+            location: draft.location.map { LocalJournalWriteRepository.EntryDraft.LocationWrite.replace($0) }
+                ?? (draft.isLocationCleared ? .clear : nil),
+            merchant: draft.merchant.trimmingCharacters(in: .whitespacesAndNewlines),
+            attachmentIds: attachmentIds ?? draft.attachments.map(\.id)
+        )
     }
 
     /// AI recognition of a payment screenshot into a draft payload — one
@@ -564,14 +668,20 @@ final class JournalStore {
     /// Uploads one photo as a private receipt staged against the ledger
     /// (the route fixes the bizType/bizId). The returned id joins the
     /// entry's `attachments` when the entry posts, which is what claims it
-    /// onto the entry.
+    /// onto the entry. Local branch (T2.4): the bytes stage locally and
+    /// claim on save — no network, no signed urls.
     func uploadEntryAttachment(
         ledgerId: String,
         data: Data,
         fileName: String,
         mimeType: String
     ) async throws -> EntryAttachmentUploadResponse {
-        try await client.uploadMultipart(
+        if let store = LocalStoreGateway.shared.attachmentStore,
+           LocalStoreGateway.shared.isLocal(ledgerId) {
+            let ref = try await store.stage(data: data, mimeType: mimeType)
+            return EntryAttachmentUploadResponse(attachmentId: ref.id, url: "")
+        }
+        return try await client.uploadMultipart(
             "bookkeeping/ledgers/\(ledgerId)/entries/attachments",
             fileData: data,
             fileName: fileName,
@@ -598,6 +708,27 @@ final class JournalStore {
         if let index {
             entries.remove(at: index)
             if total > 0 { total -= 1 }
+        }
+        // Local branch (T2.2): the delete is a local transaction — it
+        // cannot fail like a request, so the task only repairs sidecars.
+        if let write = LocalStoreGateway.shared.journalWrite(for: ledgerId) {
+            return Task {
+                do {
+                    try await write.deleteEntry(ledgerId: ledgerId, entryId: entry.id)
+                    if wasLastLoaded, hasMore {
+                        await loadMore()
+                    }
+                    refreshDayTotals()
+                } catch {
+                    guard self.ledgerId == ledgerId else { return }
+                    if let index, index <= entries.count,
+                       !entries.contains(where: { $0.id == entry.id }) {
+                        entries.insert(entry, at: index)
+                        total += 1
+                    }
+                    onSyncFailure(error.localizedDescription)
+                }
+            }
         }
         return Task {
             do {
@@ -648,6 +779,24 @@ final class JournalStore {
     /// predicate mirrors the query.
     func update(_ entry: JournalEntry, draft: QuickEntryDraft) async throws {
         guard let ledgerId else { throw APIError.noActiveLedger }
+        // Local branch (T2.2): the keep-rules (entryNo/creator/createdAt)
+        // live in the repository; the receipts' final set rides along.
+        if let write = LocalStoreGateway.shared.journalWrite(for: ledgerId) {
+            let attachmentIds: [String]?
+            switch draft.attachmentsPayload {
+            case .clear: attachmentIds = []
+            case .set(let ids): attachmentIds = ids
+            case nil: attachmentIds = draft.isEditingExisting ? draft.attachments.map(\.id) : nil
+            }
+            _ = try await write.updateEntry(
+                ledgerId: ledgerId,
+                entryId: entry.id,
+                editorId: LocalIdentity.userId,
+                draft: Self.localDraft(draft, attachmentIds: attachmentIds)
+            )
+            await refreshEditedEntry(entry, updated: try await write.entry(id: entry.id, ledgerId: ledgerId))
+            return
+        }
         let updated: JournalEntry = try await client.request(
             "PUT",
             "bookkeeping/ledgers/\(ledgerId)/entries/\(entry.id)",
@@ -811,6 +960,36 @@ final class JournalStore {
         // key it merges under must describe the same filters, even if the
         // visible filters move before the task body runs.
         let snapshotKey = currentSnapshotKey
+        // Local branch (C3): the same summary contract from the local
+        // aggregation — including the budget drill's includeExcluded
+        // ride-along (its rows DO include creator opt-outs, so the header
+        // totals must too).
+        if LocalStoreGateway.shared.isLocal(ledgerId),
+           let reportRepository = LocalStoreGateway.shared.reportRepository {
+            let capture = currentFilters
+            let includeExcluded = capture.budgetExcluded != nil
+            dayTotalsTask?.cancel()
+            dayTotalsTask = Task {
+                do {
+                    let localFilter = localFilter(capture, includeExcluded: includeExcluded)
+                    let days = try await reportRepository.dailySummary(
+                        ledgerId: ledgerId,
+                        filter: localFilter,
+                        shareMode: capture.shareMode == .line ? .line : .members,
+                        tzOffsetMinutes: AppDates.localTzOffsetMinutes
+                    )
+                    guard self.ledgerId == ledgerId, !Task.isCancelled else { return }
+                    let map = Dictionary(
+                        uniqueKeysWithValues: days.map { ($0.day, $0) }
+                    )
+                    if dayTotals != map { dayTotals = map }
+                    mergeIntoCache(snapshotKey: snapshotKey) { $0.dayTotals = map }
+                } catch {
+                    // Keep the previous totals; the next reload retries.
+                }
+            }
+            return
+        }
         let summaryPath = "bookkeeping/ledgers/\(ledgerId)/reports/daily-summary"
             + Self.dailySummaryQuery(filters: currentFilters)
         dayTotalsTask?.cancel()

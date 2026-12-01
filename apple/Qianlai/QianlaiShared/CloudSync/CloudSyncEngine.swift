@@ -1,0 +1,1115 @@
+//
+//  CloudSyncEngine.swift
+//  Qianlai
+//
+
+import CloudKit
+import Foundation
+import GRDB
+import os
+
+/// The one `CKSyncEngine` per process (T2.3): every local ledger's rows
+/// sync through it to the user's iCloud PRIVATE database.
+///
+/// Zone strategy (the dev plan §3): one custom zone per ledger
+/// (`qianlai-ledger-<ledgerId>` — deleting a ledger deletes its zone, an
+/// atomic state-clean removal) plus one per-install `qianlai-local-profile`
+/// zone for the real accounts and the local-scoped preferences (deleting a
+/// ledger never touches it).
+///
+/// State discipline (R1, the plan's hard rule): CKSyncEngine's own state
+/// serialization IS the only sync state store — persisted to Application
+/// Support through the engine's `stateUpdate` events (the official
+/// interface, event-driven, atomic write). No invented state, no manual
+/// serialization formats, no outbox file. The in-memory `CloudSyncOutbox`
+/// bridges write-repository commits into `pendingRecordZoneChanges`
+/// (which the engine persists); an app death between commit and enqueue
+/// is healed by the startup full enqueue (sends are idempotent
+/// overwrites keyed by the stable recordName).
+///
+/// accountChange (the plan's §3): sign-out → stop, keep every local row
+/// (登出 iCloud → 停同步保留本地数据); sign-in → full re-enqueue (重登录
+/// → 自动续传). Local reads/writes never consult the engine — they are
+/// storage operations and run regardless (Q2③).
+///
+/// Record schema: `CloudSyncMapping`'s frozen v1 (C4). Photos ride
+/// `attachment` records' CKAsset; entry records never carry bytes; a
+/// quota failure on a photo leaves its `pendingSync` flag set (Q2② — the
+/// 空间不足 surface reads the count), text data keeps flowing.
+@MainActor
+final class CloudSyncEngine: NSObject {
+    static let shared = CloudSyncEngine()
+
+    /// Nonisolated entry for the write repositories' outbox hooks (they
+    /// run on GRDB lanes): hops to the main actor to drain the outbox
+    /// into the engine's pending changes. No-op before activation.
+    nonisolated static func requestTick() {
+        Task { @MainActor in
+            shared.tick()
+        }
+    }
+
+    /// The container from the entitlements (the app's own identifier).
+    private static let containerID = "iCloud.top.hapaul.qianlai"
+
+    /// Diagnostics: every sync-relevant step lands here. Two sinks on
+    /// purpose — os_log at NOTICE (persists; Console.app can filter
+    /// subsystem `top.hapaul.qianlai` category `cloudsync` even after the
+    /// fact) AND, in DEBUG builds, a plain `print` (stdout), because
+    /// os_log's INFO and even NOTICE lines do not appear in Xcode's debug
+    /// console — which is exactly where a user triaging cross-device sync
+    /// is looking. The cross-device sync's first-line debugging tool
+    /// (AC3.1 triage).
+    /// Internal (not private) so the app delegate's push-registration
+    /// logging rides the same `[cloudsync]` channel (AC3.1 triage).
+    nonisolated static func logLine(_ message: String) {
+        Logger(subsystem: "top.hapaul.qianlai", category: "cloudsync")
+            .notice("\(message, privacy: .public)")
+        #if DEBUG
+        print("[cloudsync] \(message)")
+        #endif
+    }
+
+    /// The engine state's persistence file (Application Support — the
+    /// plan's pinned home; the attachments directory's sibling).
+    private static var stateFileURL: URL? {
+        guard
+            let support = FileManager.default.urls(
+                for: .applicationSupportDirectory, in: .userDomainMask
+            ).first
+        else { return nil }
+        let directory = support.appendingPathComponent("Qianlai", isDirectory: true)
+        return directory.appendingPathComponent("cloud-sync-state.data")
+    }
+
+    /// Send batch cap: CKSyncEngine splits per batch; a modest cap keeps
+    /// operations under CloudKit's limits with photos in the mix.
+    private static let batchSize = 200
+
+    let status = CloudSyncStatus()
+    private var syncEngine: CKSyncEngine?
+    private var database: LocalDatabase?
+    /// Zones this process has already pushed a `.saveZone` for — the
+    /// ensure pass runs once per zone per launch (re-saves are idempotent,
+    /// the set only saves the round trips).
+    private var zonesEnsuredThisRun: Set<String> = []
+    /// Foreground polling (ISSUE-141 无感拉取): CKSyncEngine's push-driven
+    /// Server copies of records that failed an insert-shaped save with
+    /// `serverRecordChanged` ("record to insert already exists") — the
+    /// startup full re-enqueue hits this for every record the server
+    /// already has. The cached server record carries the server's change
+    /// tag, so re-sending the local fields **on top of it** goes out as
+    /// an UPDATE instead of another rejected insert (the Apple
+    /// sample-app pattern; conflict policy: local wins, personal-ledger
+    /// scale). Thread-safe: the send batches load records off-main.
+    private let serverRecords = LockedServerRecordCache()
+    /// recordName → (zoneName, recordType) for the record provider — the
+    /// enqueue side's type map. The outbox carries the type; pending
+    /// changes (persisted engine state) only carry record IDs, so the
+    /// provider rebuilds rows from this map. Entries added before a crash
+    /// that never got sent fall back to the startup full enqueue.
+    private let recordTypeByRecordName = LockedDictionary<String, (zoneName: String, recordType: String)>()
+
+    /// Idempotent activation: opens the engine when the container is
+    /// reachable; otherwise parks in `.icloudUnavailable` (Q2① — 未登录
+    /// iCloud 可建可用，登录后自动开始同步). Call again on sign-in.
+    func activate(database: LocalDatabase) {
+        self.database = database
+        guard syncEngine == nil else {
+            tick()
+            return
+        }
+        let container = CKContainer(identifier: Self.containerID)
+        Self.logLine("activate: engine starting (container \(Self.containerID))")
+        // The engine only fires accountChange on ACCOUNT CHANGES — a cold
+        // start with no account produces no event, and the status would
+        // sit at idle claiming 已同步 while nothing can sync. Probe the
+        // account up front and set the truth.
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let accountStatus = try await container.accountStatus()
+                Self.logLine("activate: accountStatus=\(String(describing: accountStatus))")
+                if accountStatus != .available {
+                    status.update(.icloudUnavailable)
+                }
+            } catch {
+                Self.logLine("activate: accountStatus probe failed: \(error.localizedDescription)")
+                status.update(.icloudUnavailable, message: error.localizedDescription)
+            }
+        }
+        let saved: CKSyncEngine.State.Serialization? = Self.readStateSerialization()
+        Self.logLine("activate: persisted state \(saved != nil ? "found" : "absent (first run)")")
+        let configuration = CKSyncEngine.Configuration(
+            database: container.privateCloudDatabase,
+            stateSerialization: saved,
+            delegate: self
+        )
+        syncEngine = CKSyncEngine(configuration)
+        Self.logLine("activate: CKSyncEngine created")
+        status.update(.idle)
+        Task { await fullEnqueueAtLaunch() }
+        tick()
+    }
+
+    /// The diagnostics surface's manual pass (user-initiated, NOT an
+    /// automatic fallback): drain the write-path outbox, send pending
+    /// changes, fetch the other devices' changes — the same work a
+    /// scheduled pass performs. Triage value: if a manual pass lands the
+    /// other device's entry, delivery works and only the push channel
+    /// is broken; if it doesn't, the CloudKit layer itself needs the
+    /// full `[cloudsync]` log.
+    private var isRunningManualPass = false
+
+    func syncNow() {
+        guard let syncEngine, !isRunningManualPass else { return }
+        isRunningManualPass = true
+        Self.logLine("sync now: manual pass requested")
+        status.update(.syncing)
+        tick()
+        Task { [weak self] in
+            defer { Task { @MainActor in self?.isRunningManualPass = false } }
+            guard let self else { return }
+            do {
+                try await self.syncEngine?.fetchChanges()
+                try await self.syncEngine?.sendChanges()
+                await MainActor.run { self.status.update(.idle) }
+                Self.logLine("sync now: pass finished")
+            } catch {
+                await MainActor.run {
+                    self.status.update(.error, message: error.localizedDescription)
+                }
+                Self.logLine("sync now failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// The diagnostics surface's repair path: stop the engine, wipe the
+    /// persisted state, re-activate. The fresh engine re-enqueues every
+    /// zone (idempotent overwrites by recordName) and re-fetches from
+    /// zero tokens (idempotent upserts; entry_no collisions remap). This
+    /// is how records stranded by an old build's failed apply recover —
+    /// their change token already advanced, so plain fetches never
+    /// re-deliver them.
+    func resetSyncState() {
+        Self.logLine("reset: wiping engine state (full re-fetch + re-send)")
+        syncEngine = nil
+        if let url = Self.stateFileURL {
+            do {
+                try FileManager.default.removeItem(at: url)
+                Self.logLine("reset: state file removed")
+            } catch {
+                Self.logLine("reset: state file removal skipped (\(error.localizedDescription))")
+            }
+        }
+        zonesEnsuredThisRun.removeAll()
+        if let database {
+            activate(database: database)
+        }
+    }
+
+    /// Drains the write path's outbox into the engine's pending changes.
+    /// Called after every local write (the repositories' hooks) and on
+    /// activation. Zones referenced by the drained changes are ensured
+    /// (a pending `.saveZone` once per zone per process — idempotent on
+    /// the server).
+    func tick() {
+        guard let syncEngine else { return }
+        let (zoneDeletions, recordDeletions, changes) = CloudSyncOutbox.shared.drain()
+        if !zoneDeletions.isEmpty {
+            syncEngine.state.add(pendingDatabaseChanges: zoneDeletions.map {
+                .deleteZone(CKRecordZone.ID(zoneName: $0, ownerName: CKCurrentUserDefaultName))
+            })
+        }
+        if !recordDeletions.isEmpty {
+            var deletionPending: [CKSyncEngine.PendingRecordZoneChange] = []
+            for deletion in recordDeletions {
+                let zoneID = CKRecordZone.ID(zoneName: deletion.zoneName, ownerName: CKCurrentUserDefaultName)
+                deletionPending.append(
+                    .deleteRecord(CloudSyncMapping.recordID(deletion.recordName, zoneID: zoneID))
+                )
+                recordTypeByRecordName.set(deletion.recordName, (deletion.zoneName, deletion.recordType))
+            }
+            syncEngine.state.add(pendingRecordZoneChanges: deletionPending)
+        }
+        guard !changes.isEmpty else { return }
+        var pending: [CKSyncEngine.PendingRecordZoneChange] = []
+        var zoneSaves: [CKRecordZone] = []
+        for change in changes {
+            if !zonesEnsuredThisRun.contains(change.zoneName) {
+                zonesEnsuredThisRun.insert(change.zoneName)
+                zoneSaves.append(CKRecordZone(zoneName: change.zoneName))
+            }
+            let zoneID = CKRecordZone.ID(zoneName: change.zoneName, ownerName: CKCurrentUserDefaultName)
+            let recordID = CloudSyncMapping.recordID(change.recordName, zoneID: zoneID)
+            pending.append(.saveRecord(recordID))
+            recordTypeByRecordName.set(change.recordName, (change.zoneName, change.recordType))
+        }
+        if !zoneSaves.isEmpty {
+            syncEngine.state.add(pendingDatabaseChanges: zoneSaves.map { .saveZone($0) })
+        }
+        syncEngine.state.add(pendingRecordZoneChanges: pending)
+    }
+
+    /// Adds every row of one ledger's zone (the zone's whole content) —
+    /// the create flow's bootstrap and the startup healing pass.
+    func enqueueLedgerZone(ledgerId: String) async {
+        guard let database else { return }
+        let zoneName = CloudSyncOutbox.ledgerZone(ledgerId)
+        let outbox = CloudSyncOutbox.shared
+        do {
+            try await database.writer.read { db in
+                // Rows the registry marks CLEAN are converged with the
+                // server — re-sending them insert-shaped fails forever.
+                // Dirty rows (locally edited after their last send) are
+                // NOT skipped: re-sending them update-shaped from the
+                // stored tag is the crash-before-persist heal (v6).
+                let synced = try SyncedRecord.cleanNames(db)
+                guard let ledger = try LocalLedgerRow.fetchOne(db, key: ledgerId) else { return }
+                if !synced.contains(ledger.id) {
+                    outbox.enqueue(zoneName: zoneName, recordType: CloudSyncMapping.RecordType.ledger, recordName: ledger.id)
+                }
+                let members = try LocalLedgerMemberRow
+                    .filter(Column("ledger_id") == ledgerId)
+                    .fetchAll(db)
+                for row in members where !synced.contains(row.id) {
+                    outbox.enqueue(zoneName: zoneName, recordType: CloudSyncMapping.RecordType.ledgerMember, recordName: row.id)
+                }
+                let accounts = try LocalBookAccountRow
+                    .filter(Column("ledger_id") == ledgerId)
+                    .fetchAll(db)
+                for row in accounts where !synced.contains(row.id) {
+                    outbox.enqueue(zoneName: zoneName, recordType: CloudSyncMapping.RecordType.bookAccount, recordName: row.id)
+                }
+                let entries = try LocalJournalEntryRow
+                    .filter(Column("ledger_id") == ledgerId)
+                    .fetchAll(db)
+                for row in entries where !synced.contains(row.id) {
+                    outbox.enqueue(zoneName: zoneName, recordType: CloudSyncMapping.RecordType.journalEntry, recordName: row.id)
+                }
+                let entryIds = entries.map(\.id)
+                if !entryIds.isEmpty {
+                    let placeholders = entryIds.map { _ in "?" }.joined(separator: ",")
+                    let lines = try LocalJournalLineRow.fetchAll(
+                        db, sql: "SELECT * FROM qianlai_journal_line WHERE entry_id IN (\(placeholders))",
+                        arguments: StatementArguments(entryIds)
+                    )
+                    for row in lines where !synced.contains(row.id) {
+                        outbox.enqueue(zoneName: zoneName, recordType: CloudSyncMapping.RecordType.journalLine, recordName: row.id)
+                    }
+                    let participants = try LocalEntryParticipantRow.fetchAll(
+                        db, sql: "SELECT * FROM qianlai_journal_entry_participant WHERE entry_id IN (\(placeholders))",
+                        arguments: StatementArguments(entryIds)
+                    )
+                    for row in participants where !synced.contains(row.id) {
+                        outbox.enqueue(zoneName: zoneName, recordType: CloudSyncMapping.RecordType.entryParticipant, recordName: row.id)
+                    }
+                }
+                let projects = try LocalProjectRow
+                    .filter(Column("ledger_id") == ledgerId)
+                    .fetchAll(db)
+                for row in projects {
+                    if !synced.contains(row.id) {
+                        outbox.enqueue(zoneName: zoneName, recordType: CloudSyncMapping.RecordType.project, recordName: row.id)
+                    }
+                    let members = try LocalProjectMemberRow
+                        .filter(Column("project_id") == row.id)
+                        .fetchAll(db)
+                    for member in members where !synced.contains(member.id) {
+                        outbox.enqueue(zoneName: zoneName, recordType: CloudSyncMapping.RecordType.projectMember, recordName: member.id)
+                    }
+                }
+                let years = try LocalBudgetYearRow
+                    .filter(Column("ledger_id") == ledgerId)
+                    .fetchAll(db)
+                for row in years {
+                    if !synced.contains(row.id) {
+                        outbox.enqueue(zoneName: zoneName, recordType: CloudSyncMapping.RecordType.budgetYear, recordName: row.id)
+                    }
+                    let overrides = try LocalBudgetMonthOverrideRow
+                        .filter(Column("budget_year_id") == row.id)
+                        .fetchAll(db)
+                    for override in overrides where !synced.contains(override.id) {
+                        outbox.enqueue(zoneName: zoneName, recordType: CloudSyncMapping.RecordType.budgetMonthOverride, recordName: override.id)
+                    }
+                }
+                let categoryBudgets = try LocalCategoryBudgetRow
+                    .filter(Column("ledger_id") == ledgerId)
+                    .fetchAll(db)
+                for row in categoryBudgets where !synced.contains(row.id) {
+                    outbox.enqueue(zoneName: zoneName, recordType: CloudSyncMapping.RecordType.categoryBudgetYear, recordName: row.id)
+                }
+            }
+        } catch {
+            status.update(.error, message: error.localizedDescription)
+        }
+        tick()
+    }
+
+    /// The startup healing pass: on the engine's FIRST run (no persisted
+    /// state) enqueue every zone's rows — sends are idempotent overwrites.
+    /// On later runs the engine's persisted pending changes already carry
+    /// the work; a clean resync rides the accountChange sign-in path.
+    /// The startup healing pass: ALWAYS re-enqueues every zone's rows
+    /// (sends are idempotent overwrites keyed by the stable recordName —
+    /// the engine dedupes what's already pending). The first version of
+    /// this only ran when no persisted state existed, and the field
+    /// report proved that gap real: a state file from an earlier broken
+    /// build (Server-Rejected era) carried no pending changes, so the
+    /// skipped enqueue left the rows un-sent forever — "zone saved but
+    /// no records ever arrived". A startup full pass costs one batched
+    /// upload of the local content per launch (personal-ledger scale:
+    /// negligible) and guarantees the cloud converges to local.
+    private func fullEnqueueAtLaunch() async {
+        guard let database else {
+            Self.logLine("full enqueue skipped (no database)")
+            return
+        }
+        Self.logLine("full enqueue: startup pass — enqueuing every zone's rows (idempotent)")
+        // Profile zone first (real accounts + local preferences).
+        let outbox = CloudSyncOutbox.shared
+        do {
+            try await database.writer.read { db in
+                let realAccounts = try LocalRealAccountRow.fetchAll(db)
+                for row in realAccounts {
+                    outbox.enqueue(
+                        zoneName: CloudSyncOutbox.profileZone,
+                        recordType: CloudSyncMapping.RecordType.realAccount,
+                        recordName: row.id
+                    )
+                }
+                let preferences = try LocalPreferenceRow
+                    .filter(Column("scope_type") == "ledger")
+                    .fetchAll(db)
+                for row in preferences {
+                    outbox.enqueue(
+                        zoneName: CloudSyncOutbox.profileZone,
+                        recordType: CloudSyncMapping.RecordType.userPreference,
+                        recordName: row.id
+                    )
+                }
+            }
+        } catch {
+            status.update(.error, message: error.localizedDescription)
+        }
+        let ledgerIds = (try? await LocalLedgerRepository(database: database).ledgerIds()) ?? []
+        for ledgerId in ledgerIds {
+            await enqueueLedgerZone(ledgerId: ledgerId)
+        }
+        tick()
+    }
+
+    // MARK: - State persistence (the official interface)
+
+    private func persistState(_ serialization: CKSyncEngine.State.Serialization) {
+        guard let url = Self.stateFileURL else { return }
+        do {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            let data = try JSONEncoder().encode(serialization)
+            // Atomic replace: a torn state file must never exist (R1).
+            try data.write(to: url, options: .atomic)
+        } catch {
+            status.update(.error, message: error.localizedDescription)
+        }
+    }
+
+    private static func readStateSerialization() -> CKSyncEngine.State.Serialization? {
+        guard let url = stateFileURL, let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: data)
+    }
+
+    // MARK: - Record provider (nextRecordZoneChangeBatch's row loader)
+
+    /// Loads the CKRecord for one pending save. When a cached server copy
+    /// exists for the record (the change-tag registry's archived copy, or
+    /// a conflict's rejected-save cache), the local fields are written
+    /// ONTO that copy — it carries the server's current change tag, so
+    /// the send goes out as an UPDATE instead of another rejected insert.
+    /// Unknown record names (a pending change whose row has since been
+    /// deleted locally) convert to deletes — the cloud copy must go with
+    /// it.
+    private func record(for recordID: CKRecord.ID) async -> CKRecord? {
+        guard let database else { return nil }
+        let recordName = recordID.recordName
+        guard let (zoneName, recordType) = recordTypeByRecordName.get(recordName) else {
+            return nil
+        }
+        let zoneID = CKRecordZone.ID(zoneName: zoneName, ownerName: CKCurrentUserDefaultName)
+        do {
+            return try await database.writer.read { db -> CKRecord? in
+                guard var record = Self.loadRecord(
+                    recordName: recordName, recordType: recordType, zoneID: zoneID, db: db
+                ) else {
+                    // The row is gone locally — the cloud copy should go
+                    // too. Returning nil tells the engine to drop this
+                    // pending save; the delete rides the deletion path.
+                    Self.logLine("record provider: local row gone, dropping pending save \(recordName)")
+                    return nil
+                }
+                // The change-tag registry (v6): an update-shaped send needs
+                // a server-born CKRecord (`recordChangeTag` is read-only) —
+                // the session cache first, then the registry's archived
+                // copy, which survives relaunch (the in-memory cache alone
+                // dying was exactly how edits were silently lost).
+                let serverCopy: CKRecord? = serverRecords.get(recordName)
+                    ?? (try? SyncedRecord.entry(db, recordName: recordName))?
+                        .unarchivedServerRecord()
+                if let server = serverCopy {
+                    record = Self.mergingLocalFields(fresh: record, onto: server)
+                }
+                return record
+            }
+        } catch {
+            return nil
+        }
+    }
+
+    /// The update-shape merge: the server-born copy (its change tag is the
+    /// authority) with the fresh local values written over it. A server
+    /// key the local record no longer carries gets nil'd — a cleared
+    /// field must stay cleared. Static + nonisolated for the wire-layer
+    /// tests (the offline stand-in for "what goes out on the wire").
+    nonisolated static func mergingLocalFields(
+        fresh: CKRecord, onto server: CKRecord
+    ) -> CKRecord {
+        let merged: CKRecord
+        if let copied = server.copy() as? CKRecord {
+            merged = copied
+        } else {
+            // CKRecord is NSCopying; this branch is defensive.
+            merged = server
+        }
+        for key in fresh.allKeys() {
+            merged[key] = fresh[key]
+        }
+        for key in merged.allKeys() where !fresh.allKeys().contains(key) {
+            merged[key] = nil
+        }
+        return merged
+    }
+
+    nonisolated private static func loadRecord(
+        recordName: String, recordType: String, zoneID: CKRecordZone.ID, db: Database
+    ) -> CKRecord? {
+        let record: CKRecord?
+        switch recordType {
+        case CloudSyncMapping.RecordType.ledger:
+            record = try? LocalLedgerRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
+        case CloudSyncMapping.RecordType.ledgerMember:
+            record = try? LocalLedgerMemberRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
+        case CloudSyncMapping.RecordType.bookAccount:
+            record = try? LocalBookAccountRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
+        case CloudSyncMapping.RecordType.journalEntry:
+            record = try? LocalJournalEntryRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
+        case CloudSyncMapping.RecordType.journalLine:
+            record = try? LocalJournalLineRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
+        case CloudSyncMapping.RecordType.entryParticipant:
+            record = try? LocalEntryParticipantRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
+        case CloudSyncMapping.RecordType.project:
+            record = try? LocalProjectRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
+        case CloudSyncMapping.RecordType.projectMember:
+            record = try? LocalProjectMemberRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
+        case CloudSyncMapping.RecordType.budgetYear:
+            record = try? LocalBudgetYearRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
+        case CloudSyncMapping.RecordType.budgetMonthOverride:
+            record = try? LocalBudgetMonthOverrideRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
+        case CloudSyncMapping.RecordType.categoryBudgetYear:
+            record = try? LocalCategoryBudgetRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
+        case CloudSyncMapping.RecordType.userPreference:
+            record = try? LocalPreferenceRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
+        case CloudSyncMapping.RecordType.realAccount:
+            record = try? LocalRealAccountRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
+        case CloudSyncMapping.RecordType.attachment:
+            guard let row = try? LocalAttachmentRow.fetchOne(db, key: recordName) else {
+                record = nil
+                break
+            }
+            var asset: CKAsset?
+            if let directory = try? LocalAttachmentStore.directory(),
+               FileManager.default.fileExists(atPath: directory.appendingPathComponent(row.filePath).path) {
+                asset = CKAsset(fileURL: directory.appendingPathComponent(row.filePath))
+            }
+            record = CloudSyncMapping.encode(row, zoneID: zoneID, asset: asset)
+        default:
+            record = nil
+        }
+        if record == nil {
+            // Visibility for the send path: a nil record here silently
+            // drops the pending save from the batch (the engine skips it) —
+            // the exact shape a lost type-map entry or a missing local row
+            // produces.
+            CloudSyncEngine.logLine(
+                "record provider: NO local row for \(recordType)/\(recordName) — pending save will be skipped"
+            )
+        }
+        return record
+    }
+
+    // MARK: - Fetched-change application
+
+    /// The fetch-apply order: parents before children, so a batch's
+    /// records mostly land on the first pass (CloudKit does NOT order
+    /// modifications parent-first). The multi-round retry in the event
+    /// handler covers anything that still arrives early.
+    nonisolated private static let applyOrder: [String] = [
+        CloudSyncMapping.RecordType.ledger,
+        CloudSyncMapping.RecordType.ledgerMember,
+        CloudSyncMapping.RecordType.realAccount,
+        CloudSyncMapping.RecordType.bookAccount,
+        CloudSyncMapping.RecordType.project,
+        CloudSyncMapping.RecordType.projectMember,
+        CloudSyncMapping.RecordType.journalEntry,
+        CloudSyncMapping.RecordType.journalLine,
+        CloudSyncMapping.RecordType.entryParticipant,
+        CloudSyncMapping.RecordType.budgetYear,
+        CloudSyncMapping.RecordType.budgetMonthOverride,
+        CloudSyncMapping.RecordType.categoryBudgetYear,
+        CloudSyncMapping.RecordType.userPreference,
+        CloudSyncMapping.RecordType.attachment,
+    ]
+
+    /// Applies one fetched record (upsert by stable id). THROWS on
+    /// storage failure — most importantly the FK violation when a child
+    /// lands before its parent — so the event handler's multi-round loop
+    /// can retry it after the parent has landed. A record of a
+    /// TOMBSTONED ledger — the delete/fetch race's replay — is dropped
+    /// instead: the ledger itself, and every direct child whose
+    /// `ledgerId` names a tombstoned ledger. Attachment records lack a
+    /// ledgerId (their chain runs through the entry); a race-window
+    /// replay lands as a harmless orphan row the ledger's absence keeps
+    /// invisible, and the zone deletion removes it server-side moments
+    /// later. Fetched applies never re-enqueue sends — the write repos
+    /// are the only outbox feed.
+    nonisolated static func applyRecord(
+        _ record: CKRecord, db: Database, tombstones: Set<String>
+    ) throws {
+        if tombstones.contains(record.recordID.recordName) {
+            return
+        }
+        // Direct children: their decoded row carries the ledger id — drop
+        // rows of tombstoned ledgers before the type dispatch.
+        if let ledgerId = record["ledgerId"] as? String, tombstones.contains(ledgerId) {
+            return
+        }
+        try applyByType(record, db: db)
+    }
+
+    /// Inverts the zone naming convention (`CloudSyncOutbox.ledgerZone`):
+    /// `qianlai-ledger-<id>` → `<id>`. The profile zone and any unknown
+    /// zone return nil.
+    nonisolated static func ledgerId(fromZoneName zoneName: String) -> String? {
+        let prefix = "qianlai-ledger-"
+        guard zoneName.hasPrefix(prefix) else { return nil }
+        let id = String(zoneName.dropFirst(prefix.count))
+        return id.isEmpty ? nil : id
+    }
+
+    /// The type dispatch behind the tombstone gate.
+    nonisolated private static func applyByType(_ record: CKRecord, db: Database) throws {
+        switch record.recordType {
+        case CloudSyncMapping.RecordType.ledger:
+            if let row = CloudSyncMapping.decodeLedger(record) {
+                try row.save(db)
+                CloudSyncEngine.logLine("applied ledger record: \(row.id) name=\(row.name)")
+            }
+        case CloudSyncMapping.RecordType.ledgerMember:
+            if let row = CloudSyncMapping.decodeLedgerMember(record) { try row.save(db) }
+        case CloudSyncMapping.RecordType.bookAccount:
+            if let row = CloudSyncMapping.decodeBookAccount(record) { try row.save(db) }
+        case CloudSyncMapping.RecordType.journalEntry:
+            if var row = CloudSyncMapping.decodeJournalEntry(record) {
+                let wanted = row.entryNo
+                do {
+                    try row.save(db)
+                } catch {
+                    // The two devices count entryNos independently, so
+                    // concurrent posts collide on UNIQUE(ledger_id, entry_no)
+                    // with DIFFERENT recordNames (the by-id upsert is still
+                    // an insert here). entry_no is display ordering only —
+                    // remap the fetched entry past the ledger's real max
+                    // and keep both entries.
+                    let localMax = (try? Int.fetchOne(
+                        db,
+                        sql: "SELECT COALESCE(MAX(entry_no), 0) FROM qianlai_journal_entry WHERE ledger_id = ?",
+                        arguments: [row.ledgerId]
+                    )) ?? 0
+                    row.entryNo = (localMax ?? 0) + 1
+                    Self.logLine(
+                        "entry_no collision on apply: \(row.id) wanted \(wanted) → remapped \(row.entryNo)"
+                    )
+                    try row.save(db)
+                }
+                // Advance the ledger's monotonic counter: fetched entries
+                // carry entryNos the local counter has never issued, and
+                // the NEXT local post computes entryNo = lastEntryNo + 1 —
+                // without this it collides on UNIQUE(ledger_id, entry_no)
+                // (the observed mac 记一笔 crash after syncing).
+                try db.execute(
+                    sql: "UPDATE qianlai_ledger SET last_entry_no = MAX(last_entry_no, ?) WHERE id = ?",
+                    arguments: [row.entryNo, row.ledgerId]
+                )
+                CloudSyncEngine.logLine(
+                    "applied journal entry: \(row.id) entryNo=\(row.entryNo)"
+                )
+            }
+        case CloudSyncMapping.RecordType.journalLine:
+            if let row = CloudSyncMapping.decodeJournalLine(record) { try row.save(db) }
+        case CloudSyncMapping.RecordType.entryParticipant:
+            if let row = CloudSyncMapping.decodeEntryParticipant(record) { try row.save(db) }
+        case CloudSyncMapping.RecordType.project:
+            if let row = CloudSyncMapping.decodeProject(record) { try row.save(db) }
+        case CloudSyncMapping.RecordType.projectMember:
+            if let row = CloudSyncMapping.decodeProjectMember(record) { try row.save(db) }
+        case CloudSyncMapping.RecordType.budgetYear:
+            if let row = CloudSyncMapping.decodeBudgetYear(record) { try row.save(db) }
+        case CloudSyncMapping.RecordType.budgetMonthOverride:
+            if let row = CloudSyncMapping.decodeBudgetMonthOverride(record) { try row.save(db) }
+        case CloudSyncMapping.RecordType.categoryBudgetYear:
+            if let row = CloudSyncMapping.decodeCategoryBudget(record) { try row.save(db) }
+        case CloudSyncMapping.RecordType.userPreference:
+            if let row = CloudSyncMapping.decodeUserPreference(record) { try row.save(db) }
+        case CloudSyncMapping.RecordType.realAccount:
+            if let row = CloudSyncMapping.decodeRealAccount(record) { try row.save(db) }
+        case CloudSyncMapping.RecordType.attachment:
+            guard let row = CloudSyncMapping.decodeAttachment(record) else { return }
+            // The bytes: write the fetched asset into the attachments
+            // directory before the row lands. A failed asset write is NOT
+            // a storage failure (the row still lands; the bytes come with
+            // the next delivery of this record) — so no throw here.
+            if let asset = record["file"] as? CKAsset,
+               let source = asset.fileURL,
+               let data = try? Data(contentsOf: source),
+               let directory = try? LocalAttachmentStore.directory() {
+                try? data.write(
+                    to: directory.appendingPathComponent(row.filePath),
+                    options: .atomic
+                )
+            }
+            try row.save(db)
+        default:
+            break
+        }
+    }
+
+    /// Deletes rows by record name (fetched deletions, including a
+    /// cascade's remote echo).
+    nonisolated private static func applyDeletion(recordID: CKRecord.ID, db: Database) {
+        let recordName = recordID.recordName
+        _ = try? LocalLedgerRow.deleteOne(db, key: recordName)
+        _ = try? LocalLedgerMemberRow.deleteOne(db, key: recordName)
+        _ = try? LocalBookAccountRow.deleteOne(db, key: recordName)
+        _ = try? LocalJournalEntryRow.deleteOne(db, key: recordName)
+        _ = try? LocalJournalLineRow.deleteOne(db, key: recordName)
+        _ = try? LocalEntryParticipantRow.deleteOne(db, key: recordName)
+        _ = try? LocalProjectRow.deleteOne(db, key: recordName)
+        _ = try? LocalProjectMemberRow.deleteOne(db, key: recordName)
+        _ = try? LocalBudgetYearRow.deleteOne(db, key: recordName)
+        _ = try? LocalBudgetMonthOverrideRow.deleteOne(db, key: recordName)
+        _ = try? LocalCategoryBudgetRow.deleteOne(db, key: recordName)
+        _ = try? LocalPreferenceRow.deleteOne(db, key: recordName)
+        _ = try? LocalRealAccountRow.deleteOne(db, key: recordName)
+        _ = try? LocalAttachmentRow.deleteOne(db, key: recordName)
+    }
+}
+
+/// A tiny Sendable locked dictionary for the provider's type map.
+nonisolated final class LockedDictionary<Key: Hashable, Value>: Sendable {
+    private let lock = NSLock()
+    private var storage: [Key: Value] = [:]
+
+    func set(_ key: Key, _ value: Value) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage[key] = value
+    }
+
+    func get(_ key: Key) -> Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[key]
+    }
+}
+
+/// Thread-safe cache of the server's copies of records that failed an
+/// insert-shaped save (see `CloudSyncEngine.serverRecords`).
+nonisolated final class LockedServerRecordCache: Sendable {
+    private let lock = NSLock()
+    private var storage: [String: CKRecord] = [:]
+
+    func set(_ record: CKRecord) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage[record.recordID.recordName] = record
+    }
+
+    func get(_ recordName: String) -> CKRecord? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[recordName]
+    }
+
+    func remove(_ recordName: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeValue(forKey: recordName)
+    }
+}
+
+// MARK: - CKSyncEngineDelegate
+
+extension CloudSyncEngine: CKSyncEngineDelegate {
+    /// The engine's event pump: state persists, status surfaces, fetched
+    /// changes apply, sent changes clean up. Every branch ends with a
+    /// `tick()` — write hooks land while sends run.
+    func handleEvent(_ event: CKSyncEngine.Event, syncEngine: CKSyncEngine) async {
+        Self.logLine("event: \(String(describing: type(of: event)))")
+        switch event {
+        case .stateUpdate(let event):
+            // R1's whole point: the engine hands us its serialized state —
+            // persist it atomically, touch nothing else about it.
+            persistState(event.stateSerialization)
+
+        case .accountChange(let event):
+            Self.logLine("accountChange: \(String(describing: event.changeType))")
+            switch event.changeType {
+            case .signIn, .switchAccounts:
+                // 重登录 → 自动续传: a fresh account gets the full enqueue
+                // (the engine's state was persisted under the previous
+                // account — the resend is idempotent overwrites).
+                await fullEnqueueAtLaunch()
+                status.update(.idle)
+            case .signOut:
+                // 登出 iCloud → 停同步保留本地数据.
+                status.update(.icloudUnavailable)
+            }
+
+        case .willFetchChanges, .willSendChanges, .willFetchRecordZoneChanges:
+            status.update(.syncing)
+
+        case .didFetchChanges, .didSendChanges, .didFetchRecordZoneChanges:
+            status.update(.idle)
+
+        case .fetchedRecordZoneChanges(let event):
+            Self.logLine(
+                "fetched: \(event.modifications.count) modifications, \(event.deletions.count) deletions [types: \(event.modifications.map(\.record.recordType).joined(separator: ","))]"
+            )
+            if let database {
+                do {
+                    try await database.writer.write { db in
+                        // The tombstone set rides the batch: a replayed
+                        // record of a deleted ledger (and its direct
+                        // children) must not resurrect — the zone deletion
+                        // may still be in flight while the fetch runs.
+                        let tombstones = try SyncTombstone.allIds(db)
+                        if !tombstones.isEmpty {
+                            Self.logLine("tombstones active: \(tombstones.count)")
+                        }
+                        // Parents-before-children ordering + multi-round
+                        // retry: CloudKit does NOT order modifications
+                        // parent-first, and the local store's FK
+                        // constraints reject a child whose parent row
+                        // hasn't landed yet (the observed 账本同步了但条目
+                        // 没有的 cause — a swallowed FK error lost the
+                        // record for good, since the engine considers the
+                        // batch delivered). Each round applies what it
+                        // can; parents landing let their children through
+                        // on the next round.
+                        let ordered = event.modifications
+                            .map(\.record)
+                            .sorted { a, b in
+                                let aIndex = Self.applyOrder.firstIndex(of: a.recordType) ?? Self.applyOrder.count
+                                let bIndex = Self.applyOrder.firstIndex(of: b.recordType) ?? Self.applyOrder.count
+                                if aIndex != bIndex { return aIndex < bIndex }
+                                return a.recordID.recordName < b.recordID.recordName
+                            }
+                        var remaining = ordered
+                        var rounds = 0
+                        var lastErrors: [String: Error] = [:]
+                        while !remaining.isEmpty, rounds < 5 {
+                            rounds += 1
+                            var failed: [CKRecord] = []
+                            for record in remaining {
+                                do {
+                                    try Self.applyRecord(record, db: db, tombstones: tombstones)
+                                    // Registry (v6): archive the server's
+                                    // copy — its change tag is what makes
+                                    // the provider send future edits of
+                                    // this record update-shaped (a tagless
+                                    // send of an existing recordName is
+                                    // rejected `serverRecordChanged` with
+                                    // no mergeable copy, and the edit
+                                    // silently died — the 分类名不同步
+                                    // root cause). The in-memory cache
+                                    // rides along for this session.
+                                    if let archive = LocalSyncedRecordRow.archive(record) {
+                                        serverRecords.set(record)
+                                        try SyncedRecord.mark(
+                                            recordName: record.recordID.recordName,
+                                            recordType: record.recordType,
+                                            serverRecord: archive,
+                                            db: db
+                                        )
+                                    }
+                                } catch {
+                                    failed.append(record)
+                                    lastErrors[record.recordID.recordName] = error
+                                }
+                            }
+                            let progressed = failed.count < remaining.count
+                            remaining = failed
+                            if rounds > 1, !progressed { break }
+                        }
+                        if !remaining.isEmpty {
+                            Self.logLine(
+                                "fetch apply: \(remaining.count) records still failing after \(rounds) rounds [types: \(remaining.map(\.recordType).joined(separator: ","))]"
+                            )
+                            for record in remaining {
+                                let error = lastErrors[record.recordID.recordName]
+                                    .map { String(describing: $0) } ?? "unknown"
+                                Self.logLine(
+                                    "fetch apply failure: \(record.recordType)/\(record.recordID.recordName): \(error)"
+                                )
+                            }
+                        }
+                        for deletion in event.deletions {
+                            Self.applyDeletion(recordID: deletion.recordID, db: db)
+                        }
+                    }
+                    let ledgerCount = (try? await LocalStoreGateway.shared.ledgerRepository?.ledgerIds()) ?? nil
+                    Self.logLine("applied fetched batch: ledgers now \(ledgerCount?.count ?? -1)")
+                    // 无感拉取的 UI 侧：one post per batch — mounted stores
+                    // for this ledger re-read and update live.
+                    if let zoneName = event.modifications.first?.record.recordID.zoneID.zoneName,
+                       let changeLedgerId = Self.ledgerId(fromZoneName: zoneName) {
+                        LocalDataChangeCenter.post(ledgerId: changeLedgerId)
+                    }
+                    // Another device may have created a ledger (its ledger
+                    // record just landed) — refresh the routing registry
+                    // and the widget mirror so the switcher sees it.
+                    await LocalStoreGateway.shared.refreshRegistry()
+                    WidgetSyncReloadHook.reload()
+                } catch {
+                    status.update(.error, message: error.localizedDescription)
+                }
+            }
+
+        case .sentRecordZoneChanges(let event):
+            // Receipts that made it to the server clear their pending flag
+            // (Q2② — the 空间不足 surface counts the rest) AND freshen the
+            // change-tag registry: each saved record comes back carrying
+            // its NEW server tag, and the row's next edit must go out
+            // update-shaped against that tag (v6).
+            let savedIds = Set(event.savedRecords.map(\.recordID.recordName))
+            if let database, !event.savedRecords.isEmpty {
+                try? await database.writer.write { db in
+                    for record in event.savedRecords {
+                        // Freshen the registry with the post-save server
+                        // copy (new change tag inside) so the row's next
+                        // edit goes out update-shaped — even after a
+                        // relaunch (v6).
+                        if let archive = LocalSyncedRecordRow.archive(record) {
+                            serverRecords.set(record)
+                            try SyncedRecord.markSent(
+                                recordName: record.recordID.recordName,
+                                recordType: record.recordType,
+                                serverRecord: archive,
+                                db: db
+                            )
+                        }
+                    }
+                }
+            }
+            let quota = event.failedRecordSaves.contains {
+                ($0.error as? CKError)?.code == .quotaExceeded
+            }
+            if !event.failedRecordSaves.isEmpty {
+                for failure in event.failedRecordSaves {
+                    Self.logLine(
+                        "send failed: \(failure.record.recordType)/\(failure.record.recordID.recordName): \(String(describing: failure.error))"
+                    )
+                }
+            }
+            // serverRecordChanged classification (v6): a tag-bearing send
+            // rejected with a mergeable server copy is a TRUE concurrent
+            // conflict — cache the server copy (the provider overwrites
+            // its fields with the local ones and the copy's tag sends the
+            // retry as a proper update; the Apple sample's pattern). A
+            // rejection with NO copy is the tagless/insert-shaped shape —
+            // the record exists but this device never learned its tag:
+            // mark known, drop the pending save, and let the fetch
+            // deliver the server version + tag (local and cloud converge
+            // through fetch).
+            var alreadyOnServer: [String] = []
+            var conflictRetries: [String] = []
+            var zoneSaveRetry: [(zone: CKRecordZone.ID, record: CKRecord.ID)] = []
+            for failure in event.failedRecordSaves {
+                switch failure.error.code {
+                case .serverRecordChanged:
+                    let serverRecord = failure.error.userInfo[
+                        CKRecordChangedErrorServerRecordKey
+                    ] as? CKRecord
+                    if let server = serverRecord {
+                        serverRecords.set(server)
+                        syncEngine.state.add(pendingRecordZoneChanges: [
+                            .saveRecord(failure.record.recordID)
+                        ])
+                        conflictRetries.append(failure.record.recordID.recordName)
+                    } else {
+                        alreadyOnServer.append(failure.record.recordID.recordName)
+                    }
+                case .zoneNotFound:
+                    zoneSaveRetry.append(
+                        (failure.record.recordID.zoneID, failure.record.recordID)
+                    )
+                case .unknownItem:
+                    // The cached server copy is stale; the local row is
+                    // the survivor — drop the cache and retry as a fresh
+                    // insert.
+                    serverRecords.remove(failure.record.recordID.recordName)
+                    syncEngine.state.add(pendingRecordZoneChanges: [
+                        .saveRecord(failure.record.recordID)
+                    ])
+                default:
+                    Self.logLine(
+                        "send failed unhandled: \(failure.record.recordType)/\(failure.record.recordID.recordName): \(String(describing: failure.error))"
+                    )
+                }
+            }
+            if !zoneSaveRetry.isEmpty {
+                syncEngine.state.add(pendingDatabaseChanges: zoneSaveRetry.map {
+                    .saveZone(CKRecordZone(zoneID: $0.zone))
+                })
+                syncEngine.state.add(pendingRecordZoneChanges: zoneSaveRetry.map {
+                    .saveRecord($0.record)
+                })
+                Self.logLine("zone-retry: \(zoneSaveRetry.count) records re-scheduled after zone save")
+            }
+            if !conflictRetries.isEmpty {
+                Self.logLine(
+                    "conflict: \(conflictRetries.count) records rejected with a server copy — local fields re-sent as updates over the server's tag"
+                )
+            }
+            if !alreadyOnServer.isEmpty {
+                Self.logLine(
+                    "\(alreadyOnServer.count) records already on server (no mergeable copy) — marked known, deferring to fetch for the tag + server version"
+                )
+                if let database {
+                    try? await database.writer.write { db in
+                        for name in alreadyOnServer {
+                            try SyncedRecord.ensure(recordName: name, db: db)
+                        }
+                    }
+                }
+                // Pending-save removals need the record's zone; the in-memory
+                // type map normally has it (any enqueue in this session
+                // backfills). A miss must NOT fabricate an "unknown" zone —
+                // removing a pending save keyed to the wrong zone silently
+                // no-ops and the record re-sends forever. Skip the removal
+                // instead; the fetch nudge below still converges the row.
+                var removals: [CKSyncEngine.PendingRecordZoneChange] = []
+                for name in alreadyOnServer {
+                    guard let zoneName = recordTypeByRecordName.get(name)?.zoneName else {
+                        Self.logLine(
+                            "already-on-server: no zone known for \(name) — pending save left in place for the fetch to reconcile"
+                        )
+                        continue
+                    }
+                    removals.append(.saveRecord(
+                        CloudSyncMapping.recordID(
+                            name, zoneID: CKRecordZone.ID(zoneName: zoneName, ownerName: CKCurrentUserDefaultName)
+                        )
+                    ))
+                }
+                syncEngine.state.remove(pendingRecordZoneChanges: removals)
+                // Nudge a fetch now: the server versions of these records
+                // (plus anything else new) should land in the local store
+                // promptly instead of waiting for the next scheduled pass.
+                // DETACHED on purpose — CKSyncEngine forbids awaiting calls
+                // into it from within a delegate callback (fatal
+                // "BUG IN CLIENT OF CLOUDKIT" otherwise); a detached task
+                // is exactly what its error message prescribes.
+                Task.detached { [weak syncEngine] in
+                    try? await syncEngine?.fetchChanges()
+                }
+            }
+            if quota {
+                status.update(.quotaExceeded)
+            }
+            if !savedIds.isEmpty, let database {
+                let marks = savedIds
+                try? await database.writer.write { db in
+                    for id in marks {
+                        try? db.execute(
+                            sql: "UPDATE qianlai_entry_attachment SET pending_sync = 0 WHERE id = ?",
+                            arguments: [id]
+                        )
+                    }
+                }
+            }
+
+        case .fetchedDatabaseChanges(let event):
+            // Zone discovery (another device's new ledger zone) rides the
+            // engine's automatic fetch — its records arrive through the
+            // fetchedRecordZoneChanges event. Zone-level DELETIONS (AC7.1
+            // 全端删除: another device removed the ledger and its zone)
+            // must propagate to THIS device's local store — otherwise the
+            // deleted ledger lingers here forever (the observed iOS删除
+            // 账本macOS没同步).
+            Self.logLine(
+                "database changes: \(event.modifications.count) zone modifications [\(event.modifications.map(\.zoneID.zoneName).joined(separator: ","))], \(event.deletions.count) zone deletions [\(event.deletions.map(\.zoneID.zoneName).joined(separator: ","))]"
+            )
+            if let database, !event.deletions.isEmpty {
+                do {
+                    try await database.writer.write { db in
+                        for deletion in event.deletions {
+                            guard let ledgerId = Self.ledgerId(fromZoneName: deletion.zoneID.zoneName) else {
+                                continue
+                            }
+                            // Tombstone first — a replayed ledger record
+                            // from this zone must not resurrect.
+                            try SyncTombstone.record(ledgerId: ledgerId).insert(db)
+                            // The ledger row's FK cascade wipes members,
+                            // accounts, entries, lines, participants,
+                            // projects, and budgets with it.
+                            _ = try LocalLedgerRow.deleteOne(db, key: ledgerId)
+                        }
+                    }
+                    Self.logLine("applied zone deletions: \(event.deletions.count)")
+                    await LocalStoreGateway.shared.refreshRegistry()
+                    WidgetSyncReloadHook.reload()
+                    LocalDataChangeCenter.post(ledgerId: Self.ledgerId(fromZoneName: event.deletions[0].zoneID.zoneName) ?? "")
+                } catch {
+                    status.update(.error, message: error.localizedDescription)
+                }
+            }
+
+        case .sentDatabaseChanges(let event):
+            Self.logLine(
+                "sent database changes: \(event.savedZones.count) saved, \(event.deletedZoneIDs.count) deleted"
+            )
+        }
+        tick()
+    }
+
+    /// The engine's send-batch builder: resolve pending saves into records
+    /// (a vanished row converts to a cloud delete), cap the batch.
+    func nextRecordZoneChangeBatch(
+        _ context: CKSyncEngine.SendChangesContext,
+        syncEngine: CKSyncEngine
+    ) async -> CKSyncEngine.RecordZoneChangeBatch? {
+        let pending = Array(syncEngine.state.pendingRecordZoneChanges.prefix(Self.batchSize))
+        return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pending) { recordID in
+            await self.record(for: recordID)
+        }
+    }
+}
+
+/// WidgetKit reload without importing WidgetKit into the shared sources —
+/// the same seam `WidgetSync` serves on the app side; the engine lives in
+/// QianlaiShared, so the reload rides a closure the app installs.
+@MainActor
+enum WidgetSyncReloadHook {
+    nonisolated(unsafe) static var reload: () -> Void = {}
+}

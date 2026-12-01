@@ -151,6 +151,28 @@ struct SummaryProvider: TimelineProvider {
     }
 
     private static func loadEntry(now: Date = Date()) async -> SummaryEntry {
+        // T4.1 (AC4.3): a LOCAL active ledger renders from the snapshot the
+        // app publishes into the `local.` key domain — no server resource
+        // exists for it, so the fetch walk below can neither refresh nor
+        // even address it. Sign-in state is irrelevant here: the snapshot
+        // survives cloud sign-out (AC9.2) and the app republishes it after
+        // every dashboard load and posting, driving reloads itself.
+        if let ledger = WidgetDataStore.loadActiveLedger(), ledger.isLocal {
+            if let snapshot = WidgetDataStore.loadSnapshot(), snapshot.ledgerId == ledger.id {
+                // A current-month window reads as live data; an older one
+                // (the app last opened in a previous month) keeps the
+                // honest "Updated …" caption instead of wearing the stale
+                // month as if it were now.
+                let content: SummaryEntry.Content =
+                    snapshot.month == AppDates.currentYearMonth
+                    ? .data(.ledger(snapshot, ledgerName: ledger.name, currency: ledger.currency))
+                    : .offline(.ledger(snapshot, ledgerName: ledger.name, currency: ledger.currency))
+                return SummaryEntry(date: now, content: content)
+            }
+            // Nothing published yet (fresh ledger, app hasn't loaded a
+            // dashboard) — and no fetch could produce numbers either.
+            return SummaryEntry(date: now, content: .unavailable)
+        }
         guard APIClient.shared.sessionToken != nil else {
             return SummaryEntry(date: now, content: .signedOut)
         }
