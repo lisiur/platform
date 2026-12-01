@@ -39,6 +39,7 @@
 | [list-scroll-caveats.md](list-scroll-caveats.md) | List 行高闪跳、拖拽重排同数组铁律、滚动锚定不对称、隐式 section 圆角、LazyVGrid 行高估计失真 |
 | [ios26-liquid-glass.md](ios26-liquid-glass.md) | 液态玻璃 toolbar 合并/ToolbarSpacer、safeAreaBar、搜索框激活刷白改不了、Button 重着色、More 折叠 |
 | [swift6-isolation.md](swift6-isolation.md) | 默认 MainActor 下的 nonisolated 迁移模式；编译器假错「failed to produce diagnostic」 |
+| [cksyncengine-sync-discipline.md](cksyncengine-sync-discipline.md) | CKSyncEngine：recordChangeTag 只读（更新 = 副本合并）、State 无 sent-set（dirty 在发送成功处收敛）、回调不嵌套写事务；静默不同步只能 wire 层测试抓 |
 | [sf-symbols.md](sf-symbols.md) | variableValue 需 .symbolVariableValueMode(.draw)；AppKit 一行量符号固有宽度定图标列 |
 | [speech-transcriber-live-mic-stop.md](speech-transcriber-live-mic-stop.md) | SpeechAnalyzer 活麦停止 = finish 输入流（finalize* API 永不返回）；尾音补采 400ms 防末字截断；cancel 去守卫化防分析器泄漏；setActive 挪出主线程 |
 
@@ -50,3 +51,4 @@
 | [l10n-xcstrings-sync.md](l10n-xcstrings-sync.md) | xcstrings 目录同步全规则：缺 key 静默回英文、空桩、插值隐藏 key、定点插入、孤儿判定 |
 | [simulator-ui-verification.md](simulator-ui-verification.md) | 模拟器 UI 验证链路：启动参数 hook + simctl 截图；瞬态动画须 app 内抓帧 |
 | [server-contract-sync.md](server-contract-sync.md) | 端云契约同步点：能力枚举双白名单、筛选口径三处一致、服务端回显不读回等 |
+| [delivery-tree-fingerprint.md](delivery-tree-fingerprint.md) | 任务分支单 commit 交付形态三查；tree SHA 是内容指纹，压平/rebase 后验收凭证按 tree 判有效期 |
