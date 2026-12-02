@@ -675,19 +675,43 @@ final class CloudSyncEngine: NSObject {
         case CloudSyncMapping.RecordType.attachment:
             guard let row = CloudSyncMapping.decodeAttachment(record) else { return }
             // The bytes: write the fetched asset into the attachments
-            // directory before the row lands. A failed asset write is NOT
-            // a storage failure (the row still lands; the bytes come with
-            // the next delivery of this record) — so no throw here.
-            if let asset = record["file"] as? CKAsset,
-               let source = asset.fileURL,
-               let data = try? Data(contentsOf: source),
-               let directory = try? LocalAttachmentStore.directory() {
-                try? data.write(
-                    to: directory.appendingPathComponent(row.filePath),
-                    options: .atomic
+            // directory before the row lands. The row ALWAYS lands (a
+            // missing or failing asset write is NOT a storage failure —
+            // the bytes come with the next delivery of this record) —
+            // but the landed flag is decided HERE, by the local bytes
+            // state, not by the wire's pendingSync (the SENDER's upload
+            // state): bytes persisted ⇒ clean; any failure to persist
+            // them (no asset on this delivery, read/directory/write
+            // error) ⇒ the row keeps `pending_sync = 1` so the
+            // diagnostics surfaces see a pending photo instead of the
+            // failure being swallowed (D-141-2).
+            var landed = row
+            let directory = try? LocalAttachmentStore.directory()
+            let target = directory.map { $0.appendingPathComponent(row.filePath) }
+            if let target, FileManager.default.fileExists(atPath: target.path) {
+                // Bytes already local (the echo / redelivery shape) —
+                // the row lands clean without another write.
+                landed.pendingSync = false
+            } else if let asset = record["file"] as? CKAsset,
+                      let source = asset.fileURL, let target {
+                do {
+                    let data = try Data(contentsOf: source)
+                    try data.write(to: target, options: .atomic)
+                    landed.pendingSync = false
+                } catch {
+                    landed.pendingSync = true
+                    Self.logLine(
+                        "attachment bytes write FAILED: \(row.id) → \(row.filePath): \(error) — row kept pending_sync"
+                    )
+                }
+            } else {
+                // No asset (or no attachments directory) on this delivery.
+                landed.pendingSync = true
+                Self.logLine(
+                    "attachment record without bytes (asset/directory missing): \(row.id) → \(row.filePath) — row kept pending_sync"
                 )
             }
-            try row.save(db)
+            try landed.save(db)
         default:
             break
         }

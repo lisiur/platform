@@ -121,9 +121,12 @@ nonisolated enum SyncedRecord {
 
     /// The successful-send path's registry write: the saved record comes
     /// back carrying its NEW server tag — archive it so the row's next
-    /// edit goes out update-shaped (even after a relaunch). Keeps the
-    /// row's dirty flag (the caller clears it where the send consumed a
-    /// dirty edit).
+    /// edit goes out update-shaped (even after a relaunch). Send success
+    /// is also the dirty flag's convergence point (CKSyncEngine.State
+    /// keeps no sent-set — the engine cannot filter its own echo, so a
+    /// flag left set would only make the next relaunch's full re-enqueue
+    /// re-send the row once more): the send consumed the pending edit,
+    /// so the flag clears here.
     static func markSent(
         recordName: String,
         recordType: String?,
@@ -144,9 +147,10 @@ nonisolated enum SyncedRecord {
                     synced_at = excluded.synced_at,
                     record_type = excluded.record_type,
                     change_tag = excluded.change_tag,
+                    dirty = 0,
                     server_record = excluded.server_record
                 """,
-            arguments: [recordName, timestamp, recordType, serverRecord]
+            arguments: [recordName, timestamp, recordType, tag, serverRecord]
         )
     }
 

@@ -531,3 +531,93 @@ extension CloudSyncTests {
         XCTAssertEqual(posted.entryNo, 6)
     }
 }
+
+
+// MARK: - Fetched attachment bytes (D-141-2: the landed flag is the
+// local bytes state; failures stay diagnosable, never swallowed)
+
+extension CloudSyncTests {
+    /// The ledger + parent entry the attachment rows claim onto (the FK
+    /// chain the fetched apply walks: ledger → entry → attachment).
+    private func makeLedgerAndEntry(database: LocalDatabase, entryId: String) async throws {
+        let ledger = try await LocalLedgerRepository(database: database).create(
+            name: "附件账本", description: nil, currency: "CNY",
+            seedStarterAccounts: false, ownerId: "other-device"
+        )
+        let entryRecord = CKRecord(
+            recordType: CloudSyncMapping.RecordType.journalEntry,
+            recordID: CloudSyncMapping.recordID(entryId, zoneID: zoneID)
+        )
+        entryRecord["ledgerId"] = ledger.id
+        entryRecord["entryNo"] = 1
+        entryRecord["date"] = Date()
+        entryRecord["dateDayKey"] = "2026-01-15"
+        entryRecord["status"] = "posted"
+        entryRecord["countsInLedger"] = true
+        entryRecord["createdAt"] = Date()
+        try await database.writer.write { db in
+            try SelfApplyTestHook.apply(entryRecord, db: db, tombstones: [])
+        }
+    }
+
+    /// The failure path: an attachment record whose bytes are not on
+    /// this delivery (no asset) must NOT land as synced — the row keeps
+    /// `pending_sync = 1` (the diagnostics surfaces see a pending photo)
+    /// and the bytes read back nil.
+    func testFetchedAttachmentWithoutBytesStaysPending() async throws {
+        let database = try makeDatabase()
+        let entryId = "entry-att-1"
+        try await makeLedgerAndEntry(database: database, entryId: entryId)
+        let filePath = "\(UUID().uuidString).jpg"
+        let row = LocalAttachmentRow(
+            id: "at-att-1", entryId: entryId, mimeType: "image/jpeg", size: 42,
+            hash: "deadbeef", filePath: filePath,
+            createdAt: LocalValues.timestamp(from: Date()), pendingSync: false
+        )
+        // The wire claims clean (pendingSync: false) and carries no asset.
+        let record = CloudSyncMapping.encode(row, zoneID: zoneID)
+        try await database.writer.write { db in
+            try SelfApplyTestHook.apply(record, db: db, tombstones: [])
+        }
+        let landed = try await database.writer.read { db in
+            try LocalAttachmentRow.fetchOne(db, key: row.id)
+        }
+        XCTAssertEqual(landed?.pendingSync, true, "no bytes ⇒ NOT marked synced")
+        let store = LocalAttachmentStore(database: database)
+        XCTAssertNil(store.data(forId: row.id), "bytes never landed")
+    }
+
+    /// The success path: bytes persisted ⇒ the row lands CLEAN — the
+    /// local bytes state decides, the wire's pendingSync (the SENDER's
+    /// upload state) does not.
+    func testFetchedAttachmentBytesLandedCleanDespiteWirePending() async throws {
+        let database = try makeDatabase()
+        let entryId = "entry-att-2"
+        try await makeLedgerAndEntry(database: database, entryId: entryId)
+        let bytes = Data("收据字节".utf8)
+        let filePath = "\(UUID().uuidString).jpg"
+        let source = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathExtension("jpg")
+        try bytes.write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let row = LocalAttachmentRow(
+            id: "at-att-2", entryId: entryId, mimeType: "image/jpeg", size: bytes.count,
+            hash: LocalAttachmentStore.sha256Hex(bytes), filePath: filePath,
+            createdAt: LocalValues.timestamp(from: Date()), pendingSync: true
+        )
+        // The wire says pending (the sender's upload state) but the asset
+        // rides along — the local write decides.
+        let record = CloudSyncMapping.encode(row, zoneID: zoneID, asset: CKAsset(fileURL: source))
+        try await database.writer.write { db in
+            try SelfApplyTestHook.apply(record, db: db, tombstones: [])
+        }
+        let target = try LocalAttachmentStore.directory().appendingPathComponent(filePath)
+        defer { try? FileManager.default.removeItem(at: target) }
+        let landed = try await database.writer.read { db in
+            try LocalAttachmentRow.fetchOne(db, key: row.id)
+        }
+        XCTAssertEqual(landed?.pendingSync, false, "bytes persisted ⇒ clean, wire state ignored")
+        let store = LocalAttachmentStore(database: database)
+        XCTAssertEqual(store.data(forId: row.id), bytes)
+    }
+}

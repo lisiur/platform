@@ -707,4 +707,70 @@ final class LocalWriteTests: XCTestCase {
         XCTAssertEqual(entry?.dirty, false)
         XCTAssertEqual(entry?.unarchivedServerRecord()?["name"] as? String, "服务端名")
     }
+
+    /// The send's registry write archives the new server tag AND settles
+    /// the dirty flag (send success is the convergence point — D-141-1):
+    /// the row lands clean, so the startup full re-enqueue skips it
+    /// instead of re-sending what the server already has.
+    func testSentMarkClearsDirtyAndSkipsStartupResend() async throws {
+        let database = try makeDatabase()
+        let write = LocalSettingsWriteRepository(database: database)
+        let ledgerId = try await makeLedger(database: database)
+        let seeded = try await accounts(ledgerId: ledgerId, database: database)
+        let target = try XCTUnwrap(seeded.first { $0.type == .expense })
+        let zoneID = CKRecordZone.ID(zoneName: CloudSyncOutbox.ledgerZone(ledgerId), ownerName: CKCurrentUserDefaultName)
+
+        // The server copy as a prior send/fetch left it, then the local
+        // edit: the row goes dirty (the crash-before-persist heal).
+        let preEditRow = LocalBookAccountRow(
+            id: target.id, ledgerId: ledgerId, name: target.name,
+            code: nil, type: target.type.rawValue, sortOrder: 0,
+            parentId: nil, status: "active", icon: target.icon,
+            flags: "[]", meta: nil, realAccountId: nil,
+            createdAt: LocalValues.timestamp(from: Date()), updatedAt: LocalValues.timestamp(from: Date())
+        )
+        let serverCopy = CloudSyncMapping.encode(preEditRow, zoneID: zoneID)
+        try await database.writer.write { db in
+            try SyncedRecord.mark(
+                recordName: target.id, recordType: CloudSyncMapping.RecordType.bookAccount,
+                serverRecord: LocalSyncedRecordRow.archive(serverCopy), db: db
+            )
+        }
+        try await write.updateAccount(
+            ledgerId: ledgerId, accountId: target.id,
+            name: "发送中的改名", icon: nil, meta: nil,
+            status: nil, realAccountId: nil, linkRealAccount: false
+        )
+        let dirtyEntry = try await database.writer.read { db in
+            try SyncedRecord.entry(db, recordName: target.id)
+        }
+        XCTAssertEqual(dirtyEntry?.dirty, true)
+        let cleanBefore = try await database.writer.read { db in try SyncedRecord.cleanNames(db) }
+        XCTAssertFalse(cleanBefore.contains(target.id))
+
+        // The send completes: the saved record (server-born identity +
+        // local values, the wire shape) comes back carrying its new tag —
+        // markSent archives it and settles the flag here.
+        let renamedRow = try await database.writer.read { db in
+            try LocalBookAccountRow.fetchOne(db, key: target.id)
+        }
+        let sent = CloudSyncEngine.mergingLocalFields(
+            fresh: CloudSyncMapping.encode(try XCTUnwrap(renamedRow), zoneID: zoneID),
+            onto: try XCTUnwrap(dirtyEntry?.unarchivedServerRecord())
+        )
+        try await database.writer.write { db in
+            try SyncedRecord.markSent(
+                recordName: target.id, recordType: CloudSyncMapping.RecordType.bookAccount,
+                serverRecord: LocalSyncedRecordRow.archive(sent), db: db
+            )
+        }
+        let entry = try await database.writer.read { db in
+            try SyncedRecord.entry(db, recordName: target.id)
+        }
+        XCTAssertEqual(entry?.dirty, false)
+        XCTAssertEqual(entry?.unarchivedServerRecord()?["name"] as? String, "发送中的改名")
+        // …and the startup full re-enqueue now skips the converged row.
+        let clean = try await database.writer.read { db in try SyncedRecord.cleanNames(db) }
+        XCTAssertTrue(clean.contains(target.id))
+    }
 }
