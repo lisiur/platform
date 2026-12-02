@@ -241,6 +241,14 @@ nonisolated final class LocalJournalWriteRepository {
 
     /// Replaces an entry's editable surface from the draft — the update
     /// endpoint's keep-rules: `entryNo`, creator, and `createdAt` stay.
+    ///
+    /// Sync contract (ISSUE-167): the full replacement's replaced children
+    /// (old lines / participants / pruned receipts) leave the cloud too —
+    /// each replaced id rides `enqueueDeletion` on the same channel
+    /// `deleteEntry` uses, or every other device keeps applying the orphan
+    /// records forever (123 + 122 = 245). The edit also registers this
+    /// device as the entry's sweep authority and requests the ghost sweep,
+    /// so 存量 orphans from pre-fix edits converge on this edit.
     @discardableResult
     func updateEntry(
         ledgerId: String,
@@ -249,7 +257,11 @@ nonisolated final class LocalJournalWriteRepository {
         draft: EntryDraft,
         now: Date = Date()
     ) async throws -> JournalEntry {
-        try await database.writer.write { db in
+        let zoneName = CloudSyncOutbox.ledgerZone(ledgerId)
+        // The write closure returns the ids the two DELETEs are about to
+        // remove — collected AFTER every validation passed and BEFORE the
+        // deletes, so an early-throwing edit queues nothing.
+        let replaced: (lines: [String], participants: [String]) = try await database.writer.write { db in
             guard let existing = try LocalJournalEntryRow.fetchOne(db, key: entryId),
                   existing.ledgerId == ledgerId
             else {
@@ -310,6 +322,12 @@ nonisolated final class LocalJournalWriteRepository {
             try row.update(db)
 
             // Lines: full replacement (the server deletes and recreates).
+            // The replaced rows' ids leave with the closure — their cloud
+            // records must go with them.
+            let replacedLineIds = try String.fetchAll(
+                db, sql: "SELECT id FROM qianlai_journal_line WHERE entry_id = ?",
+                arguments: [entryId]
+            )
             try db.execute(
                 sql: "DELETE FROM qianlai_journal_line WHERE entry_id = ?",
                 arguments: [entryId]
@@ -325,6 +343,10 @@ nonisolated final class LocalJournalWriteRepository {
                 ).insert(db)
             }
             // Participants: full replacement.
+            let replacedParticipantIds = try String.fetchAll(
+                db, sql: "SELECT id FROM qianlai_journal_entry_participant WHERE entry_id = ?",
+                arguments: [entryId]
+            )
             try db.execute(
                 sql: "DELETE FROM qianlai_journal_entry_participant WHERE entry_id = ?",
                 arguments: [entryId]
@@ -338,16 +360,38 @@ nonisolated final class LocalJournalWriteRepository {
                     createdAt: timestamp
                 ).insert(db)
             }
+            // Sweep authority: this edit makes this device the entry's
+            // baseline — the 存量 ghost sweep judges against these rows.
+            // Atomic with the edit: a thrown validation registered nothing.
+            try SweepAuthority.register(entryId: entryId, db: db)
+            return (replacedLineIds, replacedParticipantIds)
         }
         // Sync outbox: the entry's records ride their writes.
         enqueueEntryRecords(ledgerId: ledgerId, entryId: entryId)
+        // The replaced children's cloud copies go too (the deletions ride
+        // ahead of the saves on the drain — idempotent per recordName).
+        let outbox = CloudSyncOutbox.shared
+        for id in replaced.lines {
+            outbox.enqueueDeletion(zoneName: zoneName, recordType: CloudSyncMapping.RecordType.journalLine, recordName: id)
+        }
+        for id in replaced.participants {
+            outbox.enqueueDeletion(zoneName: zoneName, recordType: CloudSyncMapping.RecordType.entryParticipant, recordName: id)
+        }
         // Attachments: the final id set claims (idempotent) and everything
-        // not in it prunes — the update endpoint's set semantics.
+        // not in it prunes — the update endpoint's set semantics. The
+        // pruned receipts' cloud copies delete through the same channel.
         if let kept = draft.attachmentIds {
             try await attachments.claim(ids: kept, entryId: entryId)
-            try await attachments.prune(entryId: entryId, keeping: kept)
+            let prunedReceiptIds = try await attachments.prune(entryId: entryId, keeping: kept)
+            for id in prunedReceiptIds {
+                outbox.enqueueDeletion(zoneName: zoneName, recordType: CloudSyncMapping.RecordType.attachment, recordName: id)
+            }
         }
         enqueueAttachments(ledgerId: ledgerId, entryId: entryId)
+        // 存量清理: the registration above is pending — ask the engine for
+        // one ghost sweep (no-op when the engine isn't running or a sweep
+        // is already in flight).
+        CloudSyncEngine.requestSweep()
         return try await entry(id: entryId, ledgerId: ledgerId)
     }
 

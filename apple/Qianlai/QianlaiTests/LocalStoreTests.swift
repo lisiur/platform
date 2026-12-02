@@ -21,15 +21,56 @@ final class LocalStoreTests: XCTestCase {
 
     func testOpeningMigratesAndIsIdempotent() throws {
         let database = try makeDatabase()
-        XCTAssertEqual(database.appliedMigrationCount, 6, "v1 schema + v2 attachments + v3 tombstones + v4 synced-registry + v5 member names + v6 change-tag registry")
+        XCTAssertEqual(database.appliedMigrationCount, 7, "v1 schema + v2 attachments + v3 tombstones + v4 synced-registry + v5 member names + v6 change-tag registry + v7 sweep authority")
         // Re-opening the SAME FILE re-runs the migrator — a no-op, no throw
         // (GRDB records applied versions in grdb_migrations).
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("local-store-tests-\(UUID().uuidString).sqlite3")
         _ = try LocalDatabase(fileURL: url)
         let reopened = try LocalDatabase(fileURL: url)
-        XCTAssertEqual(reopened.appliedMigrationCount, 6, "idempotent re-migration")
+        XCTAssertEqual(reopened.appliedMigrationCount, 7, "idempotent re-migration")
         try? FileManager.default.removeItem(at: url)
+    }
+
+    /// v7 (the edit-sync orphan fix): the sweep-authority table upgrades
+    /// in cleanly — an old database reopens with every earlier migration's
+    /// data intact (v7 only CREATEs a table), the new table's shape
+    /// answers the helpers, and stored rows survive the reopen.
+    func testV7SweepAuthorityUpgradesAndSurvivesReopen() async throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("local-store-sweep-v7-\(UUID().uuidString).sqlite3")
+        defer { try? FileManager.default.removeItem(at: url) }
+        // Populate pre-v7-era data on a fully-migrated store, then
+        // register authority rows (the v7 surface).
+        let first = try LocalDatabase(fileURL: url)
+        let ledger = try await LocalLedgerRepository(database: first).create(
+            name: "升级账本", description: nil, currency: "CNY",
+            seedStarterAccounts: false, ownerId: "me"
+        )
+        try await first.writer.write { db in
+            try SweepAuthority.register(entryId: "entry-a", db: db)
+            try SweepAuthority.register(entryId: "entry-b", db: db)
+        }
+        // Reopen (the app-upgrade path): the ledger row and the authority
+        // rows all survive; the schema answers register/pending/sweep.
+        let reopened = try LocalDatabase(fileURL: url)
+        let ledgerRow = try await reopened.writer.read { db in
+            try LocalLedgerRow.fetchOne(db, key: ledger.id)
+        }
+        XCTAssertEqual(ledgerRow?.name, "升级账本", "v7's CREATE TABLE keeps every earlier row")
+        var pending = try await reopened.writer.read { db in
+            try SweepAuthority.pendingEntryIds(db)
+        }
+        XCTAssertEqual(pending, ["entry-a", "entry-b"], "both registrations reopen pending")
+        // The swept_at gate: settle one, re-register the other.
+        try await reopened.writer.write { db in
+            try SweepAuthority.markSwept(entryIds: ["entry-a"], db: db)
+            try SweepAuthority.register(entryId: "entry-b", db: db)
+        }
+        pending = try await reopened.writer.read { db in
+            try SweepAuthority.pendingEntryIds(db)
+        }
+        XCTAssertEqual(pending, ["entry-b"], "markSwept closes a registration; a re-edit re-opens it")
     }
 
     // MARK: - Ledger lifecycle (T1.5)

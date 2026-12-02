@@ -71,6 +71,7 @@
 				CloudSync/CloudSyncOutbox.swift,
 				CloudSync/CloudSyncStatus.swift,
 				CloudSync/SyncTombstone.swift,
+				CloudSync/SweepAuthority.swift,
 				LocalStore/LocalAggregation.swift,
 				LocalStore/LocalAttachmentStore.swift,
 				LocalStore/LocalDatabase.swift,

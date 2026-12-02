@@ -38,6 +38,7 @@ nonisolated enum LocalSchema {
         registerV4(&migrator)
         registerV5(&migrator)
         registerV6(&migrator)
+        registerV7(&migrator)
     }
 
     private static func registerV1(_ migrator: inout DatabaseMigrator) {        migrator.registerMigration("v1") { db in
@@ -401,6 +402,25 @@ nonisolated enum LocalSchema {
                     user_id TEXT PRIMARY KEY NOT NULL,
                     name TEXT NOT NULL,
                     email TEXT
+                )
+                """)
+        }
+    }
+
+    /// v7 — the edit-anchored sweep authority (the edit-sync orphan fix):
+    /// one row per entry whose LATEST edit this device authored — the
+    /// mechanical "who is this entry's baseline" register the ghost sweep
+    /// judges against. Local-only (same shape as `qianlai_sync_tombstone`):
+    /// never synced, absent from `CloudSyncMapping`, the cloud schema is
+    /// untouched. `swept_at` NULL = the sweep is still owed; a timestamp
+    /// once this device's sweep ran for that entry (the idempotency gate —
+    /// a re-edit resets it to NULL and the entry sweeps again).
+    private static func registerV7(_ migrator: inout DatabaseMigrator) {
+        migrator.registerMigration("v7-sweep-authority") { db in
+            try db.execute(sql: """
+                CREATE TABLE qianlai_sweep_authority (
+                    entry_id TEXT PRIMARY KEY NOT NULL,
+                    swept_at TEXT
                 )
                 """)
         }

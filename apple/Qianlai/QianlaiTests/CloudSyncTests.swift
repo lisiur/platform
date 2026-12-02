@@ -621,3 +621,214 @@ extension CloudSyncTests {
         XCTAssertEqual(store.data(forId: row.id), bytes)
     }
 }
+
+
+// MARK: - Edit-sync orphan fix (ISSUE-167): the ghost sweep's judgment
+// matrix and the apply/delete propagation
+
+extension CloudSyncTests {
+    private func sweepChild(
+        _ name: String, entryId: String,
+        type: String = CloudSyncMapping.RecordType.journalLine
+    ) -> CloudSyncEngine.SweepObservedChild {
+        CloudSyncEngine.SweepObservedChild(
+            zoneName: zoneID.zoneName, recordType: type, recordName: name, entryId: entryId
+        )
+    }
+
+    /// The DM design's judgment matrix (pure function, no engine needed):
+    /// - an orphan of a REGISTERED entry whose local row exists → candidate;
+    /// - a child of an entry outside the register → never a candidate;
+    /// - a cloud child matching a local row (in the snapshot) → not a candidate;
+    /// - an entry whose local row is GONE (registered but absent from the
+    ///   snapshot) → its children are never candidates;
+    /// - a converged state (no cloud children beyond the snapshot) → the
+    ///   empty set, so re-running the sweep deletes nothing (idempotent).
+    func testGhostDeletionCandidateMatrix() {
+        let authority: Set<String> = ["e1"]
+        let snapshot: [String: Set<String>] = ["e1": ["keep-1", "keep-2"]]
+        let inventory: Set<CloudSyncEngine.SweepObservedChild> = [
+            sweepChild("ghost-1", entryId: "e1"),
+            sweepChild("keep-1", entryId: "e1"),
+            sweepChild("foreign-1", entryId: "e9"),
+            sweepChild("gone-child", entryId: "e2", type: CloudSyncMapping.RecordType.entryParticipant),
+        ]
+
+        let candidates = CloudSyncEngine.ghostDeletionCandidates(
+            authority: authority, snapshot: snapshot, inventory: inventory
+        )
+        XCTAssertEqual(
+            candidates,
+            [sweepChild("ghost-1", entryId: "e1")],
+            "only the registered entry's cloud-minus-local child is a candidate"
+        )
+
+        // 条目本地已消失 → 不删: e2 is judged (it holds the register) but
+        // has no snapshot entry — its child must not be touched.
+        let withGoneEntry = CloudSyncEngine.ghostDeletionCandidates(
+            authority: ["e2"], snapshot: snapshot, inventory: inventory
+        )
+        XCTAssertTrue(withGoneEntry.isEmpty)
+
+        // 已收敛 → 空集 (the sweep's idempotency): once the ghost is gone
+        // from the cloud, the diff is empty and a re-run deletes nothing.
+        let converged = CloudSyncEngine.ghostDeletionCandidates(
+            authority: authority,
+            snapshot: snapshot,
+            inventory: inventory.subtracting([sweepChild("ghost-1", entryId: "e1")])
+        )
+        XCTAssertTrue(converged.isEmpty)
+    }
+
+    /// AC1's L1 face (123 → 122): the fetched batch's two halves — the
+    /// NEW line's save and the OLD line's deletion — land on the entry's
+    /// other-device copy, and the entry ends up with exactly one line
+    /// whose amount is the latest edit's (no more 123 + 122 = 245).
+    func testEditConvergesEntryToOneLineThroughApplyAndDeletion() async throws {
+        let database = try makeDatabase()
+        let ledger = try await LocalLedgerRepository(database: database).create(
+            name: "金额账本", description: nil, currency: "CNY",
+            seedStarterAccounts: false, ownerId: "other-device"
+        )
+        // The account + entry the lines claim onto (the FK chain).
+        let accountRecord = CKRecord(
+            recordType: CloudSyncMapping.RecordType.bookAccount,
+            recordID: CloudSyncMapping.recordID("acc-1", zoneID: zoneID)
+        )
+        accountRecord["ledgerId"] = ledger.id
+        accountRecord["type"] = "expense"
+        accountRecord["status"] = "active"
+        accountRecord["createdAt"] = Date()
+        accountRecord["updatedAt"] = Date()
+        let entryRecord = CKRecord(
+            recordType: CloudSyncMapping.RecordType.journalEntry,
+            recordID: CloudSyncMapping.recordID("entry-122", zoneID: zoneID)
+        )
+        entryRecord["ledgerId"] = ledger.id
+        entryRecord["entryNo"] = 1
+        entryRecord["date"] = Date()
+        entryRecord["dateDayKey"] = "2026-01-15"
+        entryRecord["status"] = "posted"
+        entryRecord["countsInLedger"] = true
+        entryRecord["createdAt"] = Date()
+
+        func lineRecord(name: String, debitCents: Int) -> CKRecord {
+            let record = CKRecord(
+                recordType: CloudSyncMapping.RecordType.journalLine,
+                recordID: CloudSyncMapping.recordID(name, zoneID: zoneID)
+            )
+            record["entryId"] = "entry-122"
+            record["accountId"] = "acc-1"
+            record["debitCents"] = debitCents
+            record["creditCents"] = 0
+            return record
+        }
+
+        // Device B's starting state carries the OLD line (123) — the
+        // cloud orphan a pre-fix edit left behind. The fix's delivery is
+        // the fetched batch's exact halves: the new line's save rides the
+        // modifications, the old line's deletion rides applyDeletion.
+        let oldLine = lineRecord(name: "line-old-123", debitCents: 12_300)
+        let newLine = lineRecord(name: "line-new-122", debitCents: 12_200)
+        let oldLineID = CloudSyncMapping.recordID("line-old-123", zoneID: zoneID)
+        try await database.writer.write { db in
+            let tombstones = try SyncTombstone.allIds(db)
+            try CloudSyncEngine.applyRecord(accountRecord, db: db, tombstones: tombstones)
+            try CloudSyncEngine.applyRecord(entryRecord, db: db, tombstones: tombstones)
+            try CloudSyncEngine.applyRecord(oldLine, db: db, tombstones: tombstones)
+            CloudSyncEngine.applyDeletion(recordID: oldLineID, db: db)
+            try CloudSyncEngine.applyRecord(newLine, db: db, tombstones: tombstones)
+        }
+
+        let result = try await LocalJournalRepository(database: database).entries(
+            ledgerId: ledger.id, filter: .unfiltered, sort: .dateNewestFirst, limit: 10, offset: 0
+        )
+        XCTAssertEqual(result.total, 1)
+        let entry = try XCTUnwrap(result.entries.first)
+        XCTAssertEqual(entry.lines.count, 1, "the replaced line's deletion removed its local twin")
+        XCTAssertEqual(entry.valueCents, 12_200, "122 unique — no more 245")
+    }
+
+    /// AC2/AC3's L1 face, same shape: a replaced participant and a pruned
+    /// receipt converge through the same apply + deletion halves — the
+    /// other device keeps exactly one participant and one receipt.
+    func testEditReplacesParticipantAndReceiptThroughApplyAndDeletion() async throws {
+        let database = try makeDatabase()
+        let ledger = try await LocalLedgerRepository(database: database).create(
+            name: "成员账本", description: nil, currency: "CNY",
+            seedStarterAccounts: false, ownerId: "other-device"
+        )
+        let entryRecord = CKRecord(
+            recordType: CloudSyncMapping.RecordType.journalEntry,
+            recordID: CloudSyncMapping.recordID("entry-members", zoneID: zoneID)
+        )
+        entryRecord["ledgerId"] = ledger.id
+        entryRecord["entryNo"] = 1
+        entryRecord["date"] = Date()
+        entryRecord["dateDayKey"] = "2026-01-15"
+        entryRecord["status"] = "posted"
+        entryRecord["countsInLedger"] = true
+        entryRecord["createdAt"] = Date()
+
+        let oldParticipant = CKRecord(
+            recordType: CloudSyncMapping.RecordType.entryParticipant,
+            recordID: CloudSyncMapping.recordID("participant-old", zoneID: zoneID)
+        )
+        oldParticipant["entryId"] = "entry-members"
+        oldParticipant["userId"] = "ghost-member"
+        oldParticipant["createdAt"] = Date()
+        let newParticipant = CKRecord(
+            recordType: CloudSyncMapping.RecordType.entryParticipant,
+            recordID: CloudSyncMapping.recordID("participant-new", zoneID: zoneID)
+        )
+        newParticipant["entryId"] = "entry-members"
+        newParticipant["userId"] = "current-member"
+        newParticipant["createdAt"] = Date()
+
+        let oldReceipt = CloudSyncMapping.encode(
+            LocalAttachmentRow(
+                id: "receipt-old", entryId: "entry-members", mimeType: "image/jpeg",
+                size: 3, hash: "aa", filePath: "\(UUID().uuidString).jpg",
+                createdAt: LocalValues.timestamp(from: Date()), pendingSync: false
+            ),
+            zoneID: zoneID
+        )
+        let newReceipt = CloudSyncMapping.encode(
+            LocalAttachmentRow(
+                id: "receipt-new", entryId: "entry-members", mimeType: "image/jpeg",
+                size: 3, hash: "bb", filePath: "\(UUID().uuidString).jpg",
+                createdAt: LocalValues.timestamp(from: Date()), pendingSync: false
+            ),
+            zoneID: zoneID
+        )
+
+        try await database.writer.write { db in
+            let tombstones = try SyncTombstone.allIds(db)
+            try CloudSyncEngine.applyRecord(entryRecord, db: db, tombstones: tombstones)
+            try CloudSyncEngine.applyRecord(oldParticipant, db: db, tombstones: tombstones)
+            try CloudSyncEngine.applyRecord(oldReceipt, db: db, tombstones: tombstones)
+            // The edit's delivery: new rows apply, replaced rows delete.
+            try CloudSyncEngine.applyRecord(newParticipant, db: db, tombstones: tombstones)
+            try CloudSyncEngine.applyRecord(newReceipt, db: db, tombstones: tombstones)
+            CloudSyncEngine.applyDeletion(
+                recordID: CloudSyncMapping.recordID("participant-old", zoneID: zoneID), db: db
+            )
+            CloudSyncEngine.applyDeletion(
+                recordID: CloudSyncMapping.recordID("receipt-old", zoneID: zoneID), db: db
+            )
+        }
+
+        let participants = try await database.writer.read { db in
+            try LocalEntryParticipantRow
+                .filter(Column("entry_id") == "entry-members")
+                .fetchAll(db)
+        }
+        XCTAssertEqual(participants.map(\.userId), ["current-member"], "no ghost member remains")
+        let receipts = try await database.writer.read { db in
+            try LocalAttachmentRow
+                .filter(Column("entry_id") == "entry-members")
+                .fetchAll(db)
+        }
+        XCTAssertEqual(receipts.map(\.id), ["receipt-new"], "no removed receipt remains")
+    }
+}

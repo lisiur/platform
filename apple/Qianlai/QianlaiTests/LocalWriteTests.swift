@@ -14,12 +14,12 @@ import XCTest
 @testable import Qianlai
 
 final class LocalWriteTests: XCTestCase {
-    private func makeDatabase() throws -> LocalDatabase {
+    private nonisolated func makeDatabase() throws -> LocalDatabase {
         try LocalDatabase(inMemory: true)
     }
 
     /// A ledger with the seeded chart + the local identity as its member.
-    private func makeLedger(
+    private nonisolated func makeLedger(
         database: LocalDatabase,
         ownerId: String = "me"
     ) async throws -> String {
@@ -31,11 +31,11 @@ final class LocalWriteTests: XCTestCase {
         return ledger.id
     }
 
-    private func accounts(ledgerId: String, database: LocalDatabase) async throws -> [BookAccount] {
+    private nonisolated func accounts(ledgerId: String, database: LocalDatabase) async throws -> [BookAccount] {
         try await LocalReportRepository(database: database).accounts(ledgerId: ledgerId)
     }
 
-    private func draft(
+    private nonisolated func draft(
         debitAccount: String?,
         creditAccount: String?,
         amount: Double,
@@ -772,5 +772,225 @@ final class LocalWriteTests: XCTestCase {
         // …and the startup full re-enqueue now skips the converged row.
         let clean = try await database.writer.read { db in try SyncedRecord.cleanNames(db) }
         XCTAssertTrue(clean.contains(target.id))
+    }
+
+    // MARK: - Edit-sync orphan fix (ISSUE-167): the update path's
+    // replaced children leave the cloud too
+
+    /// The test host runs the real app, so a live CKSyncEngine drains the
+    /// shared outbox from the main actor the moment `requestTick` hops —
+    /// racing any assertion that follows an awaited write. This gate
+    /// blocks the main actor for the test's duration: the engine's queued
+    /// ticks wait, and ONLY the test's own explicit drains consume the
+    /// outbox.
+    private nonisolated final class MainActorGate: @unchecked Sendable {
+        private let release = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var held = false
+        private var holder: Task<Void, Never>?
+
+        func close() async {
+            holder = Task { @MainActor in
+                self.lock.lock()
+                self.held = true
+                self.lock.unlock()
+                self.release.wait()
+                self.lock.lock()
+                self.held = false
+                self.lock.unlock()
+            }
+            let start = Date()
+            while Date().timeIntervalSince(start) < 5 {
+                lock.lock()
+                let isHeld = held
+                lock.unlock()
+                if isHeld { return }
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            open() // never got the main actor — run ungated rather than hang
+        }
+
+        func open() {
+            release.signal()
+        }
+
+        deinit {
+            release.signal()
+        }
+    }
+
+    /// The write path's child saves ride a detached async task (the
+    /// re-select in `enqueueEntryRecords`) — poll-drain until the batch
+    /// settles, accumulating across drains.
+    @discardableResult
+    private nonisolated func drainOutboxUntilSettled(
+        expecting done: @escaping (_ deletions: [CloudSyncPendingChange], _ changes: [CloudSyncPendingChange]) -> Bool,
+        timeout: TimeInterval = 2
+    ) async -> (deletions: [CloudSyncPendingChange], changes: [CloudSyncPendingChange]) {
+        var deletions: [CloudSyncPendingChange] = []
+        var changes: [CloudSyncPendingChange] = []
+        let start = Date()
+        while Date().timeIntervalSince(start) < timeout {
+            let drained = CloudSyncOutbox.shared.drain()
+            deletions += drained.recordDeletions
+            changes += drained.changes
+            if done(deletions, changes) { break }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return (deletions, changes)
+    }
+
+    /// ISSUE-167's fix (AC1): editing 123 → 122 queues the REPLACED
+    /// children's cloud deletions (the bug: only the new children were
+    /// re-sent, so every other device kept applying the old 123 line —
+    /// 245). The outbox ends up holding exactly the replaced ids'
+    /// deletions plus the new children's saves; a validation-failing edit
+    /// queues nothing and registers no sweep authority.
+    nonisolated func testUpdateQueuesReplacedChildDeletionsAndFailingEditQueuesNothing() async throws {
+        let gate = MainActorGate()
+        await gate.close()
+        defer { gate.open() }
+        let database = try makeDatabase()
+        let ledgerId = try await makeLedger(database: database)
+        let write = LocalJournalWriteRepository(database: database)
+        let accounts = try await accounts(ledgerId: ledgerId, database: database)
+        let food = try XCTUnwrap(accounts.first { $0.code == "food" })
+        let pocket = try XCTUnwrap(accounts.first { $0.code == "defaultAccount" })
+        _ = CloudSyncOutbox.shared.drain()
+
+        var original = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 123)
+        original.participantUserIds = ["me"]
+        let created = try await write.createEntry(ledgerId: ledgerId, creatorId: "me", draft: original)
+        // The create's own enqueues are not this test's subject — let
+        // them settle: entry + 2 lines + 1 participant.
+        _ = await drainOutboxUntilSettled { _, changes in changes.count >= 4 }
+
+        let oldLineIds = try await database.writer.read { db in
+            try String.fetchAll(db, sql: "SELECT id FROM qianlai_journal_line WHERE entry_id = ?", arguments: [created.id])
+        }
+        let oldParticipantIds = try await database.writer.read { db in
+            try String.fetchAll(db, sql: "SELECT id FROM qianlai_journal_entry_participant WHERE entry_id = ?", arguments: [created.id])
+        }
+        XCTAssertEqual(oldLineIds.count, 2)
+        XCTAssertEqual(oldParticipantIds.count, 1)
+
+        // 123 → 122: full replacement of both children sets.
+        var edited = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 122)
+        edited.participantUserIds = ["me"]
+        _ = try await write.updateEntry(ledgerId: ledgerId, entryId: created.id, editorId: "me", draft: edited)
+
+        // The replaced children's deletions queue synchronously, into the
+        // entry's zone, on the same channel deleteEntry uses.
+        let immediate = CloudSyncOutbox.shared.drain()
+        XCTAssertEqual(
+            Set(immediate.recordDeletions.map(\.recordName)),
+            Set(oldLineIds + oldParticipantIds),
+            "every replaced child queues a cloud deletion — no orphans left behind"
+        )
+        XCTAssertTrue(
+            immediate.recordDeletions.allSatisfy { $0.zoneName == CloudSyncOutbox.ledgerZone(ledgerId) },
+            "deletions ride the entry's ledger zone"
+        )
+        // The new children's saves ride the async re-select task.
+        let newLineIds = try await database.writer.read { db in
+            try String.fetchAll(db, sql: "SELECT id FROM qianlai_journal_line WHERE entry_id = ?", arguments: [created.id])
+        }
+        let newParticipantIds = try await database.writer.read { db in
+            try String.fetchAll(db, sql: "SELECT id FROM qianlai_journal_entry_participant WHERE entry_id = ?", arguments: [created.id])
+        }
+        XCTAssertTrue(Set(newLineIds).isDisjoint(with: oldLineIds), "replacement mints fresh child ids")
+        let settled = await drainOutboxUntilSettled { deletions, changes in
+            deletions.isEmpty && Set(changes.map(\.recordName)).isSuperset(of: Set(newLineIds + newParticipantIds))
+        }
+        XCTAssertTrue(Set(settled.changes.map(\.recordName)).isSuperset(of: Set(newLineIds + newParticipantIds)))
+        // Local truth: one set of children, the amount unique at 122.
+        let assembled = try await write.entry(id: created.id, ledgerId: ledgerId)
+        XCTAssertEqual(assembled.lines.count, 2)
+        XCTAssertEqual(assembled.valueCents, 12_200, "123 → 122: the entry's amount is unique")
+        // The edit anchored this device as the entry's sweep baseline.
+        let pending = try await database.writer.read { db in
+            try SweepAuthority.pendingEntryIds(db)
+        }
+        XCTAssertEqual(pending, [created.id], "the edit registered the sweep authority")
+
+        // The validation-failing edit: throws BEFORE any collection, so
+        // nothing queues and the registration stays untouched.
+        var broken = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 10)
+        broken.lines = [(food.id, 10, 0, nil), (pocket.id, 0, 9, nil)]
+        do {
+            _ = try await write.updateEntry(ledgerId: ledgerId, entryId: created.id, editorId: "me", draft: broken)
+            XCTFail("an unbalanced edit must throw")
+        } catch let error as LocalValidationError {
+            XCTAssertTrue(error.message.contains("balanced"))
+        }
+        let afterFailure = CloudSyncOutbox.shared.drain()
+        XCTAssertTrue(afterFailure.recordDeletions.isEmpty, "a failing edit queues nothing")
+        let pendingAfter = try await database.writer.read { db in
+            try SweepAuthority.pendingEntryIds(db)
+        }
+        XCTAssertEqual(pendingAfter, [created.id], "a failing edit registers nothing")
+    }
+
+    /// ISSUE-167's fix (AC3): a pruned receipt's cloud copy deletes with
+    /// the row — the store itself stays sync-agnostic (it only hands the
+    /// removed ids back), the CALLER queues the deletions. `attachmentIds:
+    /// nil` keeps the stored receipts and queues no attachment deletions.
+    nonisolated func testPrunedReceiptQueuesAttachmentDeletion() async throws {
+        let gate = MainActorGate()
+        await gate.close()
+        defer { gate.open() }
+        let database = try makeDatabase()
+        let ledgerId = try await makeLedger(database: database)
+        let write = LocalJournalWriteRepository(database: database)
+        let store = LocalAttachmentStore(database: database)
+        let accounts = try await accounts(ledgerId: ledgerId, database: database)
+        let food = try XCTUnwrap(accounts.first { $0.code == "food" })
+        let pocket = try XCTUnwrap(accounts.first { $0.code == "defaultAccount" })
+        _ = CloudSyncOutbox.shared.drain()
+
+        let refA = try await store.stage(data: Data("receipt-A".utf8), mimeType: "image/jpeg")
+        let refB = try await store.stage(data: Data("receipt-B".utf8), mimeType: "image/png")
+        var receiptDraft = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 12)
+        receiptDraft.attachmentIds = [refA.id, refB.id]
+        let created = try await write.createEntry(ledgerId: ledgerId, creatorId: "me", draft: receiptDraft)
+        _ = await drainOutboxUntilSettled { deletions, changes in
+            deletions.isEmpty && Set(changes.map(\.recordName)).isSuperset(of: [refA.id, refB.id])
+        }
+
+        // Update keeping only refB: its row + file go, its cloud copy
+        // queues for deletion (alongside the full line replacement's
+        // deletions — the update always rebuilds the children).
+        var edit = self.draft(debitAccount: food.id, creditAccount: pocket.id, amount: 12)
+        edit.attachmentIds = [refB.id]
+        _ = try await write.updateEntry(ledgerId: ledgerId, entryId: created.id, editorId: "me", draft: edit)
+        let immediate = CloudSyncOutbox.shared.drain()
+        let attachmentDeletions = immediate.recordDeletions.filter {
+            $0.recordType == CloudSyncMapping.RecordType.attachment
+        }
+        XCTAssertEqual(attachmentDeletions.map(\.recordName), [refA.id], "the pruned receipt queues an attachment deletion")
+        XCTAssertTrue(
+            immediate.recordDeletions.contains {
+                $0.recordType == CloudSyncMapping.RecordType.journalLine
+            },
+            "the full line replacement queues its deletions on the same channel"
+        )
+        // The store's own behavior is unchanged: row gone, file gone.
+        let kept = try await store.attachments(entryId: created.id)
+        XCTAssertEqual(kept.map(\.id), [refB.id])
+        XCTAssertNil(store.data(for: refA), "the pruned receipt's file is gone")
+
+        // An edit without `attachmentIds` keeps the stored receipts —
+        // no attachment deletions queue (the line/participant deletions
+        // of the replacement do; this edit changes nothing else).
+        var keepReceipts = self.draft(debitAccount: food.id, creditAccount: pocket.id, amount: 12)
+        keepReceipts.attachmentIds = nil
+        _ = try await write.updateEntry(ledgerId: ledgerId, entryId: created.id, editorId: "me", draft: keepReceipts)
+        let second = CloudSyncOutbox.shared.drain()
+        XCTAssertTrue(
+            second.recordDeletions.filter { $0.recordType == CloudSyncMapping.RecordType.attachment }.isEmpty,
+            "attachmentIds nil keeps receipts — no attachment deletions"
+        )
+        let keptAfterKeep = try await store.attachments(entryId: created.id)
+        XCTAssertEqual(keptAfterKeep.map(\.id), [refB.id])
     }
 }

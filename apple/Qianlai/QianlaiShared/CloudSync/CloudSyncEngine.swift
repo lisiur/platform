@@ -49,6 +49,16 @@ final class CloudSyncEngine: NSObject {
         }
     }
 
+    /// Nonisolated entry for the write path's sweep hook (ISSUE-167):
+    /// `updateEntry`'s authority registration asks for one ghost sweep.
+    /// Hops to the main actor; the sweep itself only arms when pending
+    /// registrations exist, the engine is up, and no sweep is running.
+    nonisolated static func requestSweep() {
+        Task { @MainActor in
+            shared.runSweepIfNeeded()
+        }
+    }
+
     /// The container from the entitlements (the app's own identifier).
     private static let containerID = "iCloud.top.hapaul.qianlai"
 
@@ -206,6 +216,180 @@ final class CloudSyncEngine: NSObject {
         if let database {
             activate(database: database)
         }
+    }
+
+    // MARK: - Edit-anchored ghost sweep (ISSUE-167 存量清理)
+
+    /// The sweep arm's state, mutated from the fetched-apply's database
+    /// lane (collection) and the main actor (arm/finalize) — locked like
+    /// the server-record cache.
+    private let sweep = GhostSweepState()
+
+    /// The 存量 cleanup (ISSUE-167): one ghost sweep per edit batch.
+    /// Whichever device edits an entry last is mechanically its baseline
+    /// (`SweepAuthority`); the sweep re-fetches the zone from zero tokens
+    /// (the `resetSyncState` mechanism, production-proven as the
+    /// diagnostics repair path) and diffs the cloud's children of the
+    /// registered entries against the arm-time local snapshot — the
+    /// difference is exactly the orphans pre-fix edits left behind. They
+    /// delete through the ordinary deletion channel, so EVERY device
+    /// (old builds included) converges via `applyDeletion`. Never runs at
+    /// launch or sign-in: without a registration there is no baseline,
+    /// and a full-store sweep on any non-baseline device would misjudge
+    /// legitimate data as ghosts.
+    private func runSweepIfNeeded() {
+        guard let database, syncEngine != nil, !sweep.isArmed else { return }
+        Task { [weak self] in
+            guard let self, let database = self.database else { return }
+            do {
+                // One read transaction: the pending registrations plus
+                // each entry's local child ids — entries whose local row
+                // is gone are settled here (unjudgeable by design, the
+                // judgment matrix's「条目本地已消失→不删」) so they never
+                // re-trigger a sweep.
+                let (pendingIds, snapshot) = try await database.writer.read { db -> (Set<String>, [String: Set<String>]) in
+                    let pending = try SweepAuthority.pendingEntryIds(db)
+                    var snapshot: [String: Set<String>] = [:]
+                    for entryId in pending {
+                        guard try LocalJournalEntryRow.exists(db, key: entryId) else { continue }
+                        let lines = try String.fetchAll(
+                            db, sql: "SELECT id FROM qianlai_journal_line WHERE entry_id = ?",
+                            arguments: [entryId]
+                        )
+                        let participants = try String.fetchAll(
+                            db, sql: "SELECT id FROM qianlai_journal_entry_participant WHERE entry_id = ?",
+                            arguments: [entryId]
+                        )
+                        let receipts = try String.fetchAll(
+                            db, sql: "SELECT id FROM qianlai_entry_attachment WHERE entry_id = ?",
+                            arguments: [entryId]
+                        )
+                        snapshot[entryId] = Set(lines).union(participants).union(receipts)
+                    }
+                    return (pending, snapshot)
+                }
+                let gone = pendingIds.subtracting(snapshot.keys)
+                guard !snapshot.isEmpty else {
+                    if !gone.isEmpty {
+                        try await database.writer.write { db in
+                            try SweepAuthority.markSwept(entryIds: gone, db: db)
+                        }
+                    }
+                    return
+                }
+                // Arm BEFORE the reset: from here on the fetched-apply
+                // observes (never applies) the judged entries' children,
+                // so the re-fetch cannot resurrect the very orphans this
+                // sweep is about to delete — the sender gets no echo of
+                // its own deletions, and an applied orphan would sit in
+                // the local store forever.
+                self.sweep.arm(entries: Set(snapshot.keys), snapshot: snapshot)
+                Self.logLine(
+                    "sweep: armed for \(snapshot.count) entries (\(snapshot.values.reduce(0) { $0 + $1.count }) local children); re-fetching zones from zero tokens"
+                )
+                if !gone.isEmpty {
+                    try await database.writer.write { db in
+                        try SweepAuthority.markSwept(entryIds: gone, db: db)
+                    }
+                }
+                self.resetSyncState()
+            } catch {
+                Self.logLine("sweep: arm failed (\(error.localizedDescription)) — registrations stay pending")
+            }
+        }
+    }
+
+    /// The sweep's finalize (the re-fetch pass's `didFetchChanges`): diff
+    /// the collected cloud children against the arm-time snapshot, queue
+    /// the ghosts for deletion, settle the judged registrations.
+    private func finishSweep() async {
+        let (entries, snapshot, inventory) = sweep.disarm()
+        guard let database else { return }
+        let candidates = Self.ghostDeletionCandidates(
+            authority: entries, snapshot: snapshot, inventory: inventory
+        )
+        do {
+            try await database.writer.write { db in
+                try SweepAuthority.markSwept(entryIds: entries, db: db)
+            }
+            let outbox = CloudSyncOutbox.shared
+            for candidate in candidates {
+                outbox.enqueueDeletion(
+                    zoneName: candidate.zoneName,
+                    recordType: candidate.recordType,
+                    recordName: candidate.recordName
+                )
+            }
+            Self.logLine(
+                "sweep finished: \(candidates.count) ghost children queued for deletion across \(entries.count) entries"
+            )
+        } catch {
+            // The registrations stay pending (swept_at NULL) — the next
+            // edit's requestSweep re-runs the whole diff.
+            Self.logLine("sweep: finalize failed (\(error.localizedDescription)) — registrations stay pending")
+        }
+    }
+
+    /// The ghost judgment (pure, nonisolated — the L1 matrix runs it
+    /// directly): for every judged entry THAT STILL EXISTS LOCALLY (it's
+    /// in the snapshot), the collected cloud children not among the
+    /// entry's local child rows are orphan deletion candidates. Entries
+    /// outside the authority register and entries whose local row is gone
+    /// are never judged — the sweep cannot mistake another device's
+    /// legitimate data for a ghost.
+    nonisolated static func ghostDeletionCandidates(
+        authority: Set<String>,
+        snapshot: [String: Set<String>],
+        inventory: Set<SweepObservedChild>
+    ) -> Set<SweepObservedChild> {
+        var candidates = Set<SweepObservedChild>()
+        for entryId in authority {
+            guard let local = snapshot[entryId] else { continue }
+            for child in inventory where child.entryId == entryId && !local.contains(child.recordName) {
+                candidates.insert(child)
+            }
+        }
+        return candidates
+    }
+
+    /// One child record the sweep's re-fetch delivered for a ledger zone,
+    /// reduced to what the ghost judgment and the deletion queue need.
+    nonisolated struct SweepObservedChild: Hashable, Sendable {
+        var zoneName: String
+        var recordType: String
+        var recordName: String
+        var entryId: String
+    }
+
+    /// Reduces one fetched record to the sweep inventory's shape — the
+    /// three child types only, inside a ledger zone, entry resolvable
+    /// (staged attachments carry no entryId and are excluded). Nil = not
+    /// a sweep-collectable record. Internal for the locked sweep state's
+    /// observe gate (same file).
+    nonisolated static func sweepObservedChild(from record: CKRecord) -> SweepObservedChild? {
+        let type = record.recordType
+        guard type == CloudSyncMapping.RecordType.journalLine
+            || type == CloudSyncMapping.RecordType.entryParticipant
+            || type == CloudSyncMapping.RecordType.attachment
+        else { return nil }
+        let zoneName = record.recordID.zoneID.zoneName
+        guard ledgerId(fromZoneName: zoneName) != nil else { return nil }
+        let entryId: String?
+        switch type {
+        case CloudSyncMapping.RecordType.journalLine:
+            entryId = CloudSyncMapping.decodeJournalLine(record)?.entryId
+        case CloudSyncMapping.RecordType.entryParticipant:
+            entryId = CloudSyncMapping.decodeEntryParticipant(record)?.entryId
+        default:
+            entryId = CloudSyncMapping.decodeAttachment(record)?.entryId
+        }
+        guard let entryId else { return nil }
+        return SweepObservedChild(
+            zoneName: zoneName,
+            recordType: type,
+            recordName: record.recordID.recordName,
+            entryId: entryId
+        )
     }
 
     /// Drains the write path's outbox into the engine's pending changes.
@@ -718,8 +902,9 @@ final class CloudSyncEngine: NSObject {
     }
 
     /// Deletes rows by record name (fetched deletions, including a
-    /// cascade's remote echo).
-    nonisolated private static func applyDeletion(recordID: CKRecord.ID, db: Database) {
+    /// cascade's remote echo). Internal so the tests drive the same
+    /// deletion propagation the fetched-changes handler runs.
+    nonisolated static func applyDeletion(recordID: CKRecord.ID, db: Database) {
         let recordName = recordID.recordName
         _ = try? LocalLedgerRow.deleteOne(db, key: recordName)
         _ = try? LocalLedgerMemberRow.deleteOne(db, key: recordName)
@@ -753,6 +938,67 @@ nonisolated final class LockedDictionary<Key: Hashable, Value>: Sendable {
         lock.lock()
         defer { lock.unlock() }
         return storage[key]
+    }
+}
+
+/// The ghost sweep's armed state (`CloudSyncEngine.sweep`): written by
+/// the main actor (arm/disarm) and read+mutated from the fetched-apply's
+/// database lane (the per-record observe gate) — locked like the
+/// server-record cache.
+nonisolated final class GhostSweepState: Sendable {
+    private let lock = NSLock()
+    private var armed = false
+    private var entries: Set<String> = []
+    private var snapshot: [String: Set<String>] = [:]
+    private var inventory: Set<CloudSyncEngine.SweepObservedChild> = []
+
+    var isArmed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return armed
+    }
+
+    /// Arms the sweep: from here on the fetched-apply observes (never
+    /// applies) the judged entries' child records.
+    func arm(entries: Set<String>, snapshot: [String: Set<String>]) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.armed = true
+        self.entries = entries
+        self.snapshot = snapshot
+        self.inventory = []
+    }
+
+    /// Disarms and hands back the whole batch for the finalize.
+    func disarm() -> (
+        entries: Set<String>,
+        snapshot: [String: Set<String>],
+        inventory: Set<CloudSyncEngine.SweepObservedChild>
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        armed = false
+        let result = (entries, snapshot, inventory)
+        entries = []
+        snapshot = [:]
+        inventory = []
+        return result
+    }
+
+    /// The fetched-apply's per-record gate: when armed and the record is
+    /// a child of a judged entry, collect it and tell the caller to SKIP
+    /// the apply — the re-fetch must not resurrect the orphans this sweep
+    /// is judging (the sender gets no echo of its own deletions, so an
+    /// applied orphan would sit in the local store forever). Returns
+    /// false = apply normally.
+    func observeAndSkipIfJudged(_ record: CKRecord) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard armed else { return false }
+        guard let child = CloudSyncEngine.sweepObservedChild(from: record) else { return false }
+        guard entries.contains(child.entryId) else { return false }
+        inventory.insert(child)
+        return true
     }
 }
 
@@ -812,7 +1058,16 @@ extension CloudSyncEngine: CKSyncEngineDelegate {
         case .willFetchChanges, .willSendChanges, .willFetchRecordZoneChanges:
             status.update(.syncing)
 
-        case .didFetchChanges, .didSendChanges, .didFetchRecordZoneChanges:
+        case .didFetchChanges:
+            status.update(.idle)
+            // The ghost sweep's finalize rides the pass boundary: the
+            // initial zero-token fetch of the fresh engine has now
+            // delivered every zone's content.
+            if sweep.isArmed {
+                await finishSweep()
+            }
+
+        case .didSendChanges, .didFetchRecordZoneChanges:
             status.update(.idle)
 
         case .fetchedRecordZoneChanges(let event):
@@ -856,6 +1111,23 @@ extension CloudSyncEngine: CKSyncEngineDelegate {
                             var failed: [CKRecord] = []
                             for record in remaining {
                                 do {
+                                    // The ghost sweep's collection arm
+                                    // (ISSUE-167): while armed, a child
+                                    // record of a judged entry is OBSERVED
+                                    // into the inventory and skipped — the
+                                    // re-fetch must not resurrect the very
+                                    // orphans the sweep is about to delete
+                                    // (the sender never receives an echo of
+                                    // its own deletions, so an applied
+                                    // orphan would sit in the local store
+                                    // forever). Everything else applies
+                                    // normally.
+                                    if sweep.observeAndSkipIfJudged(record) {
+                                        Self.logLine(
+                                            "sweep: observed (apply skipped) \(record.recordType)/\(record.recordID.recordName)"
+                                        )
+                                        continue
+                                    }
                                     try Self.applyRecord(record, db: db, tombstones: tombstones)
                                     // Registry (v6): archive the server's
                                     // copy — its change tag is what makes

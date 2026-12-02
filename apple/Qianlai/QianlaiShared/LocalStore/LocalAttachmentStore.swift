@@ -148,8 +148,13 @@ nonisolated final class LocalAttachmentStore {
     }
 
     /// Drops the receipt rows not in `keepIds` (the update path's final
-    /// set semantics) and deletes the orphaned files with them.
-    func prune(entryId: String, keeping keepIds: [String]) async throws {
+    /// set semantics) and deletes the orphaned files with them. Returns
+    /// the removed rows' ids — the CALLER queues their cloud deletions,
+    /// keeping this store sync-agnostic (the same layering deleteEntry's
+    /// receipt collection keeps; ISSUE-167: the pruned receipts' cloud
+    /// copies used to survive forever).
+    @discardableResult
+    func prune(entryId: String, keeping keepIds: [String]) async throws -> [String] {
         let rows = try await database.writer.read { db in
             try LocalAttachmentRow
                 .filter(Column("entry_id") == entryId)
@@ -157,7 +162,7 @@ nonisolated final class LocalAttachmentStore {
         }
         let keep = Set(keepIds)
         let removed = rows.filter { !keep.contains($0.id) }
-        guard !removed.isEmpty else { return }
+        guard !removed.isEmpty else { return [] }
         let directory = try Self.directory()
         try await database.writer.write { db in
             for row in removed {
@@ -167,6 +172,7 @@ nonisolated final class LocalAttachmentStore {
         for row in removed {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(row.filePath))
         }
+        return removed.map(\.id)
     }
 
     /// Deletes every receipt of one entry (the entry delete path) — rows
