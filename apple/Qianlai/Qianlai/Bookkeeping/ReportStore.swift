@@ -187,7 +187,14 @@ final class ReportStore {
     private(set) var memberTurnover: MemberTurnover?
     private(set) var isLoadingTurnover = false
 
-    private var ledgerId: String?
+    /// The ledger this store is scoped to. Internal only so the tests can
+    /// aim a passive-sync notification at the store (ISSUE-173's seam) —
+    /// production writers stay inside the store.
+    var ledgerId: String?
+
+    /// The passive bump's coalescing task (ISSUE-173) — see
+    /// `scheduleEpochBump`.
+    private var epochBumpTask: Task<Void, Never>?
 
     /// The ledger whose windowed reports (trial balance, statement,
     /// turnover) this session has already fetched. The seed makes
@@ -222,8 +229,23 @@ final class ReportStore {
         }
     }
 
-    /// 无感拉取: fetched changes for the loaded ledger → re-read every
-    /// report this store serves.
+    /// The passive-sync statistics signal (ISSUE-173): coalesces a burst
+    /// of fetched-apply notifications into one `journalEpoch` bump — the
+    /// same signal `refreshAfterPosting` raises synchronously — so every
+    /// `.onChange(of: journalEpoch)` surface recalculates after remote
+    /// changes land. Same cancel-previous shape as the windowed reload.
+    private func scheduleEpochBump() {
+        epochBumpTask?.cancel()
+        epochBumpTask = Task { [weak self] in
+            try? await Task.sleep(for: ReloadDebounce.interval)
+            guard !Task.isCancelled else { return }
+            self?.journalEpoch += 1
+        }
+    }
+
+    /// 无感拉取: fetched changes for the loaded ledger → bump the journal
+    /// epoch (coalesced, ISSUE-173) so the epoch-driven surfaces recalc,
+    /// then re-read every report this store serves.
     private func observeLocalDataChanges() {
         localDataChangeCancellable = LocalDataChangeCenter.publisher
             .receive(on: DispatchQueue.main)
@@ -232,6 +254,7 @@ final class ReportStore {
                 let changeLedgerId = notification.userInfo?[LocalDataChangeCenter.ledgerIdKey] as? String
                 Task { @MainActor in
                     guard let current = self.ledgerId, current == changeLedgerId else { return }
+                    self.scheduleEpochBump()
                     await self.load(ledgerId: current)
                 }
             }

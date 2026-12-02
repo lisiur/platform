@@ -790,6 +790,16 @@ final class CloudSyncEngine: NSObject {
         return id.isEmpty ? nil : id
     }
 
+    /// The fetched batch's UI notification (ISSUE-173): exactly one post
+    /// per `fetchedRecordZoneChanges` batch, keyed by the batch's ledger
+    /// id — delete-only batches included. The profile zone and any
+    /// unknown zone post nothing. Static so the extraction seam is
+    /// assertable without a live engine.
+    nonisolated static func postLocalDataChange(zoneID: CKRecordZone.ID) {
+        guard let ledgerId = ledgerId(fromZoneName: zoneID.zoneName) else { return }
+        LocalDataChangeCenter.post(ledgerId: ledgerId)
+    }
+
     /// The type dispatch behind the tombstone gate.
     nonisolated private static func applyByType(_ record: CKRecord, db: Database) throws {
         switch record.recordType {
@@ -1176,10 +1186,14 @@ extension CloudSyncEngine: CKSyncEngineDelegate {
                     let ledgerCount = (try? await LocalStoreGateway.shared.ledgerRepository?.ledgerIds()) ?? nil
                     Self.logLine("applied fetched batch: ledgers now \(ledgerCount?.count ?? -1)")
                     // 无感拉取的 UI 侧：one post per batch — mounted stores
-                    // for this ledger re-read and update live.
-                    if let zoneName = event.modifications.first?.record.recordID.zoneID.zoneName,
-                       let changeLedgerId = Self.ledgerId(fromZoneName: zoneName) {
-                        LocalDataChangeCenter.post(ledgerId: changeLedgerId)
+                    // for this ledger re-read and update live. The batch's
+                    // zone is read off the event's own records (CKSyncEngine
+                    // delivers this event per zone, so modifications and
+                    // deletions always share it) — a delete-only batch
+                    // notifies too (ISSUE-173).
+                    if let batchZoneID = event.modifications.first?.record.recordID.zoneID
+                        ?? event.deletions.first?.recordID.zoneID {
+                        Self.postLocalDataChange(zoneID: batchZoneID)
                     }
                     // Another device may have created a ledger (its ledger
                     // record just landed) — refresh the routing registry

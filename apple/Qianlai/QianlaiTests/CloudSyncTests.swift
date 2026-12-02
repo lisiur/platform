@@ -831,4 +831,47 @@ extension CloudSyncTests {
         }
         XCTAssertEqual(receipts.map(\.id), ["receipt-new"], "no removed receipt remains")
     }
+
+    // MARK: - Fetched-batch notification seam (ISSUE-173)
+
+    /// The fetched batch's UI notification is keyed off the batch's own
+    /// zone: a ledger zone posts exactly once with that ledger's id —
+    /// delete-only batches included, since the zone rides the event's
+    /// records rather than its modifications alone.
+    func testPostLocalDataChangeNotifiesLedgerZoneWithLedgerId() {
+        let zone = CKRecordZone.ID(
+            zoneName: "qianlai-ledger-led-9", ownerName: CKCurrentUserDefaultName
+        )
+        var posted: [String] = []
+        let observer = NotificationCenter.default.addObserver(
+            forName: LocalDataChangeCenter.name, object: nil, queue: nil
+        ) { notification in
+            if let ledgerId = notification.userInfo?[LocalDataChangeCenter.ledgerIdKey] as? String {
+                posted.append(ledgerId)
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        CloudSyncEngine.postLocalDataChange(zoneID: zone)
+
+        XCTAssertEqual(posted, ["led-9"], "one post, carrying the batch's ledger id")
+    }
+
+    /// The profile zone (and any non-ledger zone) stays silent — the sync
+    /// stack's own records must never drive stats reloads.
+    func testPostLocalDataChangeIgnoresNonLedgerZones() {
+        var posts = 0
+        let observer = NotificationCenter.default.addObserver(
+            forName: LocalDataChangeCenter.name, object: nil, queue: nil
+        ) { _ in posts += 1 }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        for zoneName in [CloudSyncOutbox.profileZone, "another-zone"] {
+            CloudSyncEngine.postLocalDataChange(
+                zoneID: CKRecordZone.ID(zoneName: zoneName, ownerName: CKCurrentUserDefaultName)
+            )
+        }
+
+        XCTAssertEqual(posts, 0)
+    }
 }
