@@ -40,3 +40,4 @@
 | 同步端到端验收归属 | 双设备真实同步面只能由人工执行的判定与拆分口径 | [同步端到端验收归属.md](同步端到端验收归属.md) |
 | git 子目录路径口径 | `git show <ref>:path` 的 path 相对仓库根解析；子目录内执行加 `./` 前缀，防误命中根目录同名文件 | [git子目录路径口径.md](git子目录路径口径.md) |
 | LocalIdentity 测试缝 | reset 套件注入不影响 `userId` 读取；第二设备形态用「外部主账本 + 本进程身份」构造 | [LocalIdentity测试缝.md](LocalIdentity测试缝.md) |
+| CKSyncEngine 拉取门闩 | 定时 fetchChanges 当兜底必静默空转（推送/激活才置位真拉）；兜底用自有 token 差分；冷启动引擎激活需早于唯一一次激活通知 | [CKSyncEngine拉取门闩.md](CKSyncEngine拉取门闩.md) |
