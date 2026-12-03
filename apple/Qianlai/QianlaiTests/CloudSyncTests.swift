@@ -875,3 +875,174 @@ extension CloudSyncTests {
         XCTAssertEqual(posts, 0)
     }
 }
+
+// MARK: - Second-device member rows (the 分摊 0.00 fix's sync face)
+
+extension CloudSyncTests {
+    /// The write path's self-seeded member row rides the wire shape the
+    /// engine already speaks (C4's ledgerMember record): applying it on
+    /// the other device lands the roster row, and a replay of the SAME
+    /// recordName is a no-op — per-recordName idempotence, one row.
+    func testLedgerMemberRecordAppliesIdempotently() async throws {
+        let database = try makeDatabase()
+        let ledgerRepository = LocalLedgerRepository(database: database)
+        let ledger = try await ledgerRepository.create(
+            name: "同步账本", description: nil, currency: "CNY",
+            seedStarterAccounts: false, ownerId: "device-a"
+        )
+        let memberZone = CKRecordZone.ID(
+            zoneName: CloudSyncOutbox.ledgerZone(ledger.id), ownerName: CKCurrentUserDefaultName
+        )
+        let member = LocalLedgerMemberRow(
+            id: "member-device-b", ledgerId: ledger.id, userId: "device-b",
+            role: "member", createdAt: LocalValues.timestamp(from: Date())
+        )
+        let record = CloudSyncMapping.encode(member, zoneID: memberZone)
+
+        for _ in 0..<2 {
+            try await database.writer.write { db in
+                try CloudSyncEngine.applyRecord(record, db: db, tombstones: [])
+            }
+        }
+        let rows = try await database.writer.read { db in
+            try LocalLedgerMemberRow
+                .filter(Column("ledger_id") == ledger.id)
+                .fetchAll(db)
+        }
+        XCTAssertEqual(rows.count, 2, "owner + the fetched member — the replay added nothing")
+        XCTAssertEqual(Set(rows.map(\.userId)), ["device-a", "device-b"])
+        XCTAssertEqual(rows.first { $0.userId == "device-b" }?.role, "member")
+    }
+
+    /// The 对端补回 chain at the seams that exist: a MEMBER-ONLY fetched
+    /// batch — just the second device's roster row landing on this
+    //  device — (a) posts exactly one data-change notification for its
+    //  ledger (the stats epoch bump, 《本地账本同步一致性》's passive-batch
+    //  invariant) and (b) flips every existing entry's member share from
+    //  0 to full without touching a single entry row — the roster is
+    //  re-read per aggregation, so the 存量 0.00 heals on the row's
+    //  arrival.
+    func testMemberOnlyBatchNotifiesOnceAndRebuildsMemberShares() async throws {
+        let database = try makeDatabase()
+        let ledgerRepository = LocalLedgerRepository(database: database)
+        let ledger = try await ledgerRepository.create(
+            name: "对端账本", description: nil, currency: "CNY",
+            seedStarterAccounts: false, ownerId: "device-a"
+        )
+        let ledgerId = ledger.id
+        // A pre-fix entry paid by device-b, whose roster row never landed
+        // here: the shape that reads 分摊 0.00 on this device.
+        let timestamp = LocalValues.timestamp(from: Date(timeIntervalSince1970: 1_760_000_000))
+        try await database.writer.write { db in
+            // The lines' FK targets the account chart — seed the two rows.
+            for (id, type, sortOrder) in [("food", "expense", 200), ("pocket", "asset", 5)] {
+                try LocalBookAccountRow(
+                    id: id, ledgerId: ledgerId, name: nil, code: nil, type: type,
+                    sortOrder: sortOrder, parentId: nil, status: "active", icon: nil,
+                    flags: "[]", meta: nil, realAccountId: nil,
+                    createdAt: timestamp, updatedAt: timestamp
+                ).insert(db)
+            }
+            try LocalJournalEntryRow(
+                id: "legacy-b", ledgerId: ledgerId, entryNo: 1,
+                date: timestamp,
+                dateDayKey: LocalAggregation.localDayKey(
+                    Date(timeIntervalSince1970: 1_760_000_000), tzOffsetMinutes: 480
+                ),
+                memo: nil, status: "posted", countsInLedger: true,
+                guestCreated: false, excludedFromBudget: false,
+                createdById: "device-b", paidById: "device-b", projectId: nil,
+                address: nil, addressName: nil, latitude: nil, longitude: nil,
+                merchant: nil, createdAt: timestamp
+            ).insert(db)
+            try LocalJournalLineRow(
+                id: "line-b-1", entryId: "legacy-b", accountId: "food",
+                debitCents: 10_000, creditCents: 0, memo: nil
+            ).insert(db)
+            try LocalJournalLineRow(
+                id: "line-b-2", entryId: "legacy-b", accountId: "pocket",
+                debitCents: 0, creditCents: 10_000, memo: nil
+            ).insert(db)
+        }
+
+        func roster() async throws -> Set<String> {
+            try await database.writer.read { db in
+                Set(try String.fetchAll(
+                    db, sql: "SELECT user_id FROM qianlai_ledger_member WHERE ledger_id = ?",
+                    arguments: [ledgerId]
+                ))
+            }
+        }
+        func assembledShare(rosterIds: Set<String>) async throws -> Int {
+            let rows = try await database.writer.read { db in
+                try LocalJournalEntryRow.fetchOne(db, key: "legacy-b")
+            }
+            let entry = try XCTUnwrap(rows)
+            let lines = try await database.writer.read { db in
+                try LocalJournalLineRow
+                    .filter(Column("entry_id") == "legacy-b")
+                    .fetchAll(db)
+            }
+            return LocalAggregation.memberSharesCents(
+                lines: lines.map { line in
+                    JournalLine(
+                        id: line.id,
+                        accountId: line.accountId,
+                        account: JournalLineAccountRef(
+                            id: line.accountId, name: nil, code: nil,
+                            type: line.debitCents >= line.creditCents ? .expense : .asset,
+                            sortOrder: 0, icon: nil, flags: nil, parent: nil
+                        ),
+                        debit: Double(line.debitCents) / 100,
+                        credit: Double(line.creditCents) / 100,
+                        memo: line.memo
+                    )
+                },
+                participantUserIds: [],
+                paidById: entry.paidById,
+                memberUserIds: rosterIds
+            )
+        }
+
+        let rosterBefore = try await roster()
+        XCTAssertEqual(rosterBefore, ["device-a"])
+        let shareBefore = try await assembledShare(rosterIds: rosterBefore)
+        XCTAssertEqual(shareBefore, 0,
+                       "the pre-fix shape shares zero on this device")
+
+        // The fetched batch: ONE ledgerMember record. The engine posts
+        // once per batch after the apply transaction commits — the seam
+        // its event handler calls.
+        let memberZone = CKRecordZone.ID(
+            zoneName: CloudSyncOutbox.ledgerZone(ledgerId), ownerName: CKCurrentUserDefaultName
+        )
+        let record = CloudSyncMapping.encode(
+            LocalLedgerMemberRow(
+                id: "member-device-b", ledgerId: ledgerId, userId: "device-b",
+                role: "member", createdAt: LocalValues.timestamp(from: Date())
+            ),
+            zoneID: memberZone
+        )
+        var posts: [String] = []
+        let observer = NotificationCenter.default.addObserver(
+            forName: LocalDataChangeCenter.name, object: nil, queue: nil
+        ) { notification in
+            if let postedLedger = notification.userInfo?[LocalDataChangeCenter.ledgerIdKey] as? String {
+                posts.append(postedLedger)
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        try await database.writer.write { db in
+            try CloudSyncEngine.applyRecord(record, db: db, tombstones: [])
+        }
+        CloudSyncEngine.postLocalDataChange(zoneID: memberZone)
+
+        XCTAssertEqual(posts, [ledgerId], "the member-only batch posts exactly once, for its ledger")
+        let rosterAfter = try await roster()
+        XCTAssertEqual(rosterAfter, ["device-a", "device-b"])
+        let shareAfter = try await assembledShare(rosterIds: rosterAfter)
+        XCTAssertEqual(shareAfter, 10_000,
+                       "the 存量 entry's share is full again — roster row only, no entry rewrite")
+    }
+}

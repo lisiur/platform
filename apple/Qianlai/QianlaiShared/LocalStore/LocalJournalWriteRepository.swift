@@ -73,13 +73,21 @@ nonisolated final class LocalJournalWriteRepository {
         // Validation inputs + the whole write share one transaction; the
         // reads inside `write` see a consistent snapshot under SQLite's
         // write lock.
-        let entryId: String = try await database.writer.write { db in
+        let written: (entryId: String, seededMemberRowId: String?) = try await database.writer.write { db in
             guard let ledgerRow = try LocalLedgerRow.fetchOne(db, key: ledgerId) else {
                 throw LocalStoreError.ledgerNotFound
             }
             guard ledgerRow.status == "active" else {
                 throw LocalValidationError(message: "This ledger is archived")
             }
+            // 自种入册 (the 分摊 0.00 fix): the writing device's identity
+            // joins the roster BEFORE the roster is read — 谁写账谁在册,
+            // offline included, so the second device's first write passes
+            // the payer/participant checks on its own books. Rides this
+            // transaction; its send enqueues after commit.
+            let seededMemberRowId = try LocalLedgerRepository.ensureMember(
+                ledgerId: ledgerId, userId: LocalIdentity.userId, db: db, now: now
+            )
             let accountRows = try LocalBookAccountRow
                 .filter(Column("ledger_id") == ledgerId)
                 .fetchAll(db)
@@ -156,11 +164,22 @@ nonisolated final class LocalJournalWriteRepository {
                     createdAt: timestamp
                 ).insert(db)
             }
-            return id
+            return (id, seededMemberRowId)
         }
+        let entryId = written.entryId
         // Sync outbox: the entry's records (T2.3 — the write path feeds
         // the engine's pending changes; idempotent sends).
         enqueueEntryRecords(ledgerId: ledgerId, entryId: entryId)
+        // The self-seeded member row rides the same channel (its dirty
+        // flag registered in-transaction; the startup full enqueue would
+        // pick the row up regardless — this makes the send immediate).
+        if let memberRowId = written.seededMemberRowId {
+            CloudSyncOutbox.shared.enqueue(
+                zoneName: CloudSyncOutbox.ledgerZone(ledgerId),
+                recordType: CloudSyncMapping.RecordType.ledgerMember,
+                recordName: memberRowId
+            )
+        }
         // Attachments claim onto the entry (file I/O already done at
         // stage time; the ids ride the draft).
         try await attachments.claim(ids: draft.attachmentIds ?? [], entryId: entryId)
@@ -261,7 +280,7 @@ nonisolated final class LocalJournalWriteRepository {
         // The write closure returns the ids the two DELETEs are about to
         // remove — collected AFTER every validation passed and BEFORE the
         // deletes, so an early-throwing edit queues nothing.
-        let replaced: (lines: [String], participants: [String]) = try await database.writer.write { db in
+        let replaced: (lines: [String], participants: [String], seededMemberRowId: String?) = try await database.writer.write { db in
             guard let existing = try LocalJournalEntryRow.fetchOne(db, key: entryId),
                   existing.ledgerId == ledgerId
             else {
@@ -273,6 +292,14 @@ nonisolated final class LocalJournalWriteRepository {
             guard ledgerRow?.status == "active" else {
                 throw LocalValidationError(message: "This ledger is archived")
             }
+            // 自种入册 (the 分摊 0.00 fix), same as createEntry: the
+            // editor's device identity joins the roster before the roster
+            // is read — an edit is a write, and the recovery action
+            // (re-edit a 存量 entry once) must never be blocked by its
+            // own editor's missing membership.
+            let seededMemberRowId = try LocalLedgerRepository.ensureMember(
+                ledgerId: ledgerId, userId: LocalIdentity.userId, db: db, now: now
+            )
             let accountRows = try LocalBookAccountRow
                 .filter(Column("ledger_id") == ledgerId)
                 .fetchAll(db)
@@ -282,7 +309,19 @@ nonisolated final class LocalJournalWriteRepository {
                 arguments: [ledgerId]
             ))
             let participants = try LocalJournalValidation.participants(draft.participantUserIds, roster: rosterUserIds)
-            let paidById = try LocalJournalValidation.paidById(draft.paidByUserId, creatorId: existing.createdById ?? editorId, roster: rosterUserIds)
+            // The payer's update branches (the server's paidByIdUpdate,
+            // missing locally until now): echoing the STORED payer back is
+            // kept WITHOUT the roster check — that echo is not a
+            // reassignment, and it's what lets a 存量 payer outside the
+            // roster stop blocking every future edit. A different explicit
+            // payer is roster-checked; nil falls back to the creator
+            // (both unchanged).
+            let paidById = try LocalJournalValidation.paidByIdForUpdate(
+                draft.paidByUserId,
+                storedPayerId: existing.paidById,
+                creatorId: existing.createdById ?? editorId,
+                roster: rosterUserIds
+            )
             let memo = try LocalJournalValidation.memo(draft.memo)
 
             var projectId = draft.projectId
@@ -364,10 +403,20 @@ nonisolated final class LocalJournalWriteRepository {
             // baseline — the 存量 ghost sweep judges against these rows.
             // Atomic with the edit: a thrown validation registered nothing.
             try SweepAuthority.register(entryId: entryId, db: db)
-            return (replacedLineIds, replacedParticipantIds)
+            return (replacedLineIds, replacedParticipantIds, seededMemberRowId)
         }
         // Sync outbox: the entry's records ride their writes.
         enqueueEntryRecords(ledgerId: ledgerId, entryId: entryId)
+        // The self-seeded member row rides the same channel (see
+        // createEntry — a no-op whenever this device is already in the
+        // roster, the steady state after the first write).
+        if let memberRowId = replaced.seededMemberRowId {
+            CloudSyncOutbox.shared.enqueue(
+                zoneName: zoneName,
+                recordType: CloudSyncMapping.RecordType.ledgerMember,
+                recordName: memberRowId
+            )
+        }
         // The replaced children's cloud copies go too (the deletions ride
         // ahead of the saves on the drain — idempotent per recordName).
         let outbox = CloudSyncOutbox.shared

@@ -464,4 +464,52 @@ final class LocalTransferDocumentTests: XCTestCase {
         let round = TransferFormat.date(fromInstant: TransferFormat.instantString(from: date))
         XCTAssertEqual(round?.timeIntervalSince1970 ?? 0, 1_768_500_000.125, accuracy: 0.001)
     }
+
+    // MARK: - The same-user two-row collapse (the 分摊 0.00 fix's R3)
+
+    /// The remap collapse's lock: one ledger can carry TWO member rows
+    /// whose keys collide under the upgrade remap — the owner row (the
+    /// install identity, remapped onto the signed-in key) + a member row
+    /// whose userId already IS the signed-in id. The export must collapse
+    /// them onto ONE member and the owner row is the one that survives
+    /// (earliest created_at). Backup exports (no remap) keep both rows:
+    /// the collapse is the upgrade path's job alone.
+    func testUpgradeExportCollapsesSameUserMemberRowsOntoTheOwnerKey() async throws {
+        let database = try LocalDatabase(inMemory: true)
+        let ledgerRepository = LocalLedgerRepository(database: database)
+        let created = try await ledgerRepository.create(
+            name: "同人两行账本", description: nil, currency: "CNY",
+            seedStarterAccounts: false, ownerId: ownerId, now: fixedNow
+        )
+        // The colliding row: the signed-in account's id as the userId (a
+        // row that arrived under the real key), later timestamp — the
+        // remap sends both rows to "user-1".
+        try await database.writer.write { db in
+            try LocalLedgerMemberRow(
+                id: "colliding-member", ledgerId: created.id, userId: "user-1",
+                role: "member",
+                createdAt: LocalValues.timestamp(from: fixedNow.addingTimeInterval(60))
+            ).insert(db)
+        }
+
+        let export = LocalTransferExport(database: database)
+        let document = try await export.document(
+            ledgerId: created.id,
+            timezoneOffsetMinutes: 480,
+            remap: .init(fromUserId: ownerId, toKey: "user-1", toName: "签署人", toEmail: "user-1@example.com"),
+            now: fixedNow
+        )
+        let ownerKeyMembers = document.members.filter { $0.key == "user-1" }
+        XCTAssertEqual(ownerKeyMembers.count, 1, "the remap collapses both rows onto one member")
+        XCTAssertEqual(ownerKeyMembers.first?.role, "owner", "the owner row survives the collapse")
+        XCTAssertEqual(ownerKeyMembers.first?.isVirtual, false, "the surviving row stays a real person")
+
+        // Without the remap (backup export), both rows ride as they are.
+        let backup = try await export.document(
+            ledgerId: created.id,
+            timezoneOffsetMinutes: 480,
+            now: fixedNow
+        )
+        XCTAssertEqual(backup.members.count, 2, "backup exports keep the rows verbatim")
+    }
 }

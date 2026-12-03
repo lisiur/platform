@@ -118,6 +118,44 @@ nonisolated final class LocalLedgerRepository {
         return serialize(row)
     }
 
+    /// The write path's self-seed (谁写账谁在册 — the 分摊 0.00 fix):
+    /// inserts THIS ledger's member row for `userId` when absent. Runs
+    /// inside the caller's write transaction and BEFORE it reads the
+    /// roster, so the second device's first write passes the
+    /// payer/participant roster checks on its own books — offline
+    /// included, no sync round trip required. Returns the new row's id
+    /// (the caller enqueues its send after the transaction commits), nil
+    /// when the membership already existed. Role stays "member" — "owner"
+    /// is the ledger-creation row's alone (the export side keys ownership
+    /// off it). Idempotent three ways: the existence check, the schema's
+    /// UNIQUE (ledger_id, user_id), and the sync channel's per-recordName
+    /// upsert. The insert marks the row dirty in the sync registry (the
+    /// `update`/`setStatus` convention) so the crash-before-persist heal
+    /// re-sends it if the app dies before the outbox drains.
+    static func ensureMember(
+        ledgerId: String,
+        userId: String,
+        db: Database,
+        now: Date = Date()
+    ) throws -> String? {
+        let exists = try Int.fetchOne(
+            db,
+            sql: "SELECT 1 FROM qianlai_ledger_member WHERE ledger_id = ? AND user_id = ? LIMIT 1",
+            arguments: [ledgerId, userId]
+        )
+        guard exists == nil else { return nil }
+        let row = LocalLedgerMemberRow(
+            id: UUID().uuidString,
+            ledgerId: ledgerId,
+            userId: userId,
+            role: "member",
+            createdAt: LocalValues.timestamp(from: now)
+        )
+        try row.insert(db)
+        try SyncedRecord.markDirty(recordName: row.id, db: db, now: now)
+        return row.id
+    }
+
     func update(_ ledger: QianlaiLedger, name: String, description: String?, currency: String) async throws {
         try await database.writer.write { db in
             guard var row = try LocalLedgerRow.fetchOne(db, key: ledger.id) else {

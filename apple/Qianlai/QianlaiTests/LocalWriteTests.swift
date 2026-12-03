@@ -10,6 +10,7 @@
 //
 
 import CloudKit
+import GRDB
 import XCTest
 @testable import Qianlai
 
@@ -992,5 +993,438 @@ final class LocalWriteTests: XCTestCase {
         )
         let keptAfterKeep = try await store.attachments(entryId: created.id)
         XCTAssertEqual(keptAfterKeep.map(\.id), [refB.id])
+    }
+
+    // MARK: - Second-device writes (the 分摊 0.00 fix: 谁写账谁在册)
+
+    /// The ledger member roster's user ids (what the roster checks and
+    /// the member-share aggregation both read).
+    private nonisolated func memberUserIds(
+        ledgerId: String, database: LocalDatabase
+    ) async throws -> Set<String> {
+        try await database.writer.read { db in
+            Set(try String.fetchAll(
+                db, sql: "SELECT user_id FROM qianlai_ledger_member WHERE ledger_id = ?",
+                arguments: [ledgerId]
+            ))
+        }
+    }
+
+    /// The entry's ledger-member share against a roster — the figure the
+    /// 分摊 caption and the member-share stats both key off.
+    private nonisolated func memberShareCents(
+        _ entry: JournalEntry, roster: Set<String>
+    ) -> Int {
+        LocalAggregation.memberSharesCents(
+            lines: entry.lines,
+            participantUserIds: (entry.participants ?? []).map(\.userId),
+            paidById: entry.paidById,
+            memberUserIds: roster
+        )
+    }
+
+    /// Writes a pre-fix 存量 entry straight into the store: the rows the
+    /// fallback-payer path produced before the roster ever held the
+    /// payer's identity. This is the shape the mac 记一笔 report showed —
+    /// 分摊 0.00, stats missing the entry.
+    private nonisolated func seedLegacyEntry(
+        database: LocalDatabase,
+        ledgerId: String,
+        foodId: String,
+        pocketId: String,
+        entryNo: Int,
+        amountCents: Int,
+        creatorId: String,
+        payerId: String?,
+        now: Date = Date(timeIntervalSince1970: 1_760_000_000)
+    ) async throws -> String {
+        let entryId = "legacy-\(entryNo)"
+        try await database.writer.write { db in
+            try LocalJournalEntryRow(
+                id: entryId,
+                ledgerId: ledgerId,
+                entryNo: entryNo,
+                date: LocalValues.timestamp(from: now),
+                dateDayKey: LocalAggregation.localDayKey(now, tzOffsetMinutes: AppDates.localTzOffsetMinutes),
+                memo: nil,
+                status: "posted",
+                countsInLedger: true,
+                guestCreated: false,
+                excludedFromBudget: false,
+                createdById: creatorId,
+                paidById: payerId,
+                projectId: nil,
+                address: nil,
+                addressName: nil,
+                latitude: nil,
+                longitude: nil,
+                merchant: nil,
+                createdAt: LocalValues.timestamp(from: now)
+            ).insert(db)
+            try LocalJournalLineRow(
+                id: UUID().uuidString, entryId: entryId, accountId: foodId,
+                debitCents: amountCents, creditCents: 0, memo: nil
+            ).insert(db)
+            try LocalJournalLineRow(
+                id: UUID().uuidString, entryId: entryId, accountId: pocketId,
+                debitCents: 0, creditCents: amountCents, memo: nil
+            ).insert(db)
+            // The monotonic counter advance: the write path and the sync
+            // apply both maintain it — a hand-seeded row must too, or the
+            // next createEntry collides on UNIQUE (ledger_id, entry_no).
+            try db.execute(
+                sql: "UPDATE qianlai_ledger SET last_entry_no = MAX(last_entry_no, ?) WHERE id = ?",
+                arguments: [entryNo, ledgerId]
+            )
+        }
+        return entryId
+    }
+
+    /// `LocalLedgerRepository.ensureMember`'s three faces: absent inserts
+    /// (role "member", dirty-registered), present skips, and the schema's
+    /// UNIQUE (ledger_id, user_id) rejects a direct duplicate — the
+    /// backstop the existence check leans on.
+    func testEnsureMemberSeedsAbsentSkipsPresentAndUniqueBackstops() async throws {
+        let database = try makeDatabase()
+        let ledgerId = try await makeLedger(database: database, ownerId: "device-a")
+
+        let seededId: String? = try await database.writer.write { db in
+            try LocalLedgerRepository.ensureMember(ledgerId: ledgerId, userId: "device-b", db: db)
+        }
+        let id = try XCTUnwrap(seededId, "an absent membership inserts a row")
+        let seeded = try await database.writer.read { db in
+            try LocalLedgerMemberRow.fetchOne(db, key: id)
+        }
+        XCTAssertEqual(seeded?.role, "member", "\"owner\" stays the creation row's role")
+        XCTAssertEqual(seeded?.ledgerId, ledgerId)
+        XCTAssertEqual(seeded?.userId, "device-b")
+        // The insert registered dirty in the same transaction (the
+        // crash-before-persist heal re-sends it if the send never runs).
+        let clean = try await database.writer.read { db in try SyncedRecord.cleanNames(db) }
+        XCTAssertFalse(clean.contains(id))
+
+        let again: String? = try await database.writer.write { db in
+            try LocalLedgerRepository.ensureMember(ledgerId: ledgerId, userId: "device-b", db: db)
+        }
+        XCTAssertNil(again, "an existing membership seeds nothing")
+        let pairCount = try await database.writer.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM qianlai_ledger_member WHERE ledger_id = ? AND user_id = ?",
+                arguments: [ledgerId, "device-b"]
+            )
+        }
+        XCTAssertEqual(pairCount, 1)
+
+        do {
+            try await database.writer.write { db in
+                try LocalLedgerMemberRow(
+                    id: UUID().uuidString, ledgerId: ledgerId, userId: "device-b",
+                    role: "member", createdAt: LocalValues.timestamp(from: Date())
+                ).insert(db)
+            }
+            XCTFail("UNIQUE (ledger_id, user_id) must reject the duplicate row")
+        } catch is DatabaseError {
+            // Expected: the schema's last-line backstop rejected the insert.
+        }
+    }
+
+    /// The report's exact scenario, L1: the ledger was created on another
+    /// device (the roster holds that device alone), THIS device writes its
+    /// first entry — the seed joins the roster with the write, the entry
+    /// counts in full for the member share, and no 分摊 caption appears.
+    /// The second write (explicit "我" payer, the quick-entry picker's
+    /// seed) rides the already-present membership and seeds nothing.
+    func testSecondDeviceFirstWriteJoinsRosterAndCountsInFull() async throws {
+        let database = try makeDatabase()
+        let ledgerId = try await makeLedger(database: database, ownerId: "device-a")
+        let write = LocalJournalWriteRepository(database: database)
+        let accounts = try await accounts(ledgerId: ledgerId, database: database)
+        let food = try XCTUnwrap(accounts.first { $0.code == "food" })
+        let pocket = try XCTUnwrap(accounts.first { $0.code == "defaultAccount" })
+        let me = LocalIdentity.userId
+
+        // First write: untagged, payer falls back to the creator — the
+        // entry shape the report showed as 分摊 0.00.
+        let entry = try await write.createEntry(
+            ledgerId: ledgerId, creatorId: me,
+            draft: draft(debitAccount: food.id, creditAccount: pocket.id, amount: 100)
+        )
+        let roster = try await memberUserIds(ledgerId: ledgerId, database: database)
+        XCTAssertEqual(roster, ["device-a", me], "the writing device joined the roster")
+        let assembled = try await write.entry(id: entry.id, ledgerId: ledgerId)
+        XCTAssertEqual(assembled.valueCents, 10_000)
+        let memberShare = memberShareCents(assembled, roster: roster)
+        XCTAssertEqual(memberShare, 10_000, "the second device's own entry counts in full")
+        XCTAssertFalse(
+            assembled.shareLeavesHeadline(memberShare),
+            "no 分摊 caption on an untagged second-device entry"
+        )
+
+        // The picker path: an explicit payer (this device's identity) on
+        // the foreign-owned ledger — threw before the fix, passes now.
+        var explicit = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 30)
+        explicit.paidByUserId = me
+        let second = try await write.createEntry(
+            ledgerId: ledgerId, creatorId: me, draft: explicit
+        )
+        let rosterAfterSecondWrite = try await memberUserIds(ledgerId: ledgerId, database: database)
+        XCTAssertEqual(rosterAfterSecondWrite, roster)
+        let rowCount = try await database.writer.read { db in
+            try Int.fetchOne(
+                db, sql: "SELECT COUNT(*) FROM qianlai_ledger_member WHERE ledger_id = ?",
+                arguments: [ledgerId]
+            )
+        }
+        XCTAssertEqual(rowCount, 2, "the second write seeded nothing — no duplicate rows")
+        XCTAssertEqual(memberShareCents(second, roster: roster), 3_000)
+    }
+
+    /// The seed's send rides the outbox exactly once: the first write
+    /// queues the member row's save (same zone as the entry's records),
+    /// a second write — membership already present — queues no member
+    /// send at all.
+    nonisolated func testSeededMemberRowRidesTheOutboxOnce() async throws {
+        let gate = MainActorGate()
+        await gate.close()
+        defer { gate.open() }
+        let database = try makeDatabase()
+        let ledgerId = try await makeLedger(database: database, ownerId: "device-a")
+        let write = LocalJournalWriteRepository(database: database)
+        let accounts = try await accounts(ledgerId: ledgerId, database: database)
+        let food = try XCTUnwrap(accounts.first { $0.code == "food" })
+        let pocket = try XCTUnwrap(accounts.first { $0.code == "defaultAccount" })
+        _ = CloudSyncOutbox.shared.drain()
+
+        _ = try await write.createEntry(
+            ledgerId: ledgerId, creatorId: LocalIdentity.userId,
+            draft: draft(debitAccount: food.id, creditAccount: pocket.id, amount: 100)
+        )
+        let settled = await drainOutboxUntilSettled { _, changes in
+            changes.contains { $0.recordType == CloudSyncMapping.RecordType.ledgerMember }
+        }
+        let memberChanges = settled.changes.filter {
+            $0.recordType == CloudSyncMapping.RecordType.ledgerMember
+        }
+        XCTAssertEqual(memberChanges.count, 1, "exactly one member-row send for the seed")
+        XCTAssertEqual(memberChanges.first?.zoneName, CloudSyncOutbox.ledgerZone(ledgerId))
+        let seededRows = try await database.writer.read { db in
+            try LocalLedgerMemberRow
+                .filter(Column("ledger_id") == ledgerId)
+                .filter(Column("user_id") == LocalIdentity.userId)
+                .fetchAll(db)
+        }
+        let seededId = try XCTUnwrap(seededRows.first?.id)
+        XCTAssertEqual(memberChanges.first?.recordName, seededId)
+
+        _ = try await write.createEntry(
+            ledgerId: ledgerId, creatorId: LocalIdentity.userId,
+            draft: draft(debitAccount: food.id, creditAccount: pocket.id, amount: 50)
+        )
+        let after = await drainOutboxUntilSettled { _, changes in changes.count >= 3 }
+        XCTAssertFalse(
+            after.changes.contains { $0.recordType == CloudSyncMapping.RecordType.ledgerMember },
+            "the second write's seed is a no-op — no member-row resend"
+        )
+    }
+
+    /// The update path's payer branches mirror the server's
+    /// `paidByIdUpdate` ternary on a 存量 entry whose payer ("ghost" — a
+    /// device whose roster row never landed) is outside the roster:
+    /// echo kept WITHOUT the check, foreign reassignment throws, nil
+    /// falls back to the creator, and a reassignment to a roster member
+    /// (this device, seeded by the edits themselves) moves the payer.
+    nonisolated func testUpdatePayerBranchesMirrorTheServer() async throws {
+        let database = try makeDatabase()
+        let ledgerId = try await makeLedger(database: database, ownerId: "device-a")
+        let write = LocalJournalWriteRepository(database: database)
+        let accounts = try await accounts(ledgerId: ledgerId, database: database)
+        let food = try XCTUnwrap(accounts.first { $0.code == "food" })
+        let pocket = try XCTUnwrap(accounts.first { $0.code == "defaultAccount" })
+        let me = LocalIdentity.userId
+        let entryId = try await seedLegacyEntry(
+            database: database, ledgerId: ledgerId, foodId: food.id, pocketId: pocket.id,
+            entryNo: 1, amountCents: 5_000, creatorId: "device-a", payerId: "ghost"
+        )
+
+        func edit(_ mutate: (inout LocalJournalWriteRepository.EntryDraft) -> Void) -> LocalJournalWriteRepository.EntryDraft {
+            var draft = self.draft(debitAccount: food.id, creditAccount: pocket.id, amount: 50)
+            mutate(&draft)
+            return draft
+        }
+
+        // a. Echo (== stored): kept without the roster check — the parity
+        //    gap this fix closes; the same edit threw before it.
+        let echoed = try await write.updateEntry(
+            ledgerId: ledgerId, entryId: entryId, editorId: me,
+            draft: edit { $0.paidByUserId = "ghost" }
+        )
+        XCTAssertEqual(echoed.paidById, "ghost", "echoing history back is not a reassignment")
+
+        // c. Reassign to a foreign id: throws like the server, payer
+        //    untouched.
+        do {
+            _ = try await write.updateEntry(
+                ledgerId: ledgerId, entryId: entryId, editorId: me,
+                draft: edit { $0.paidByUserId = "someone-else" }
+            )
+            XCTFail("a foreign reassignment must throw")
+        } catch let error as LocalValidationError {
+            XCTAssertTrue(error.message.contains("payer"))
+        }
+        let afterThrow = try await write.entry(id: entryId, ledgerId: ledgerId)
+        XCTAssertEqual(afterThrow.paidById, "ghost", "a failing edit changes nothing")
+
+        // d. nil: falls back to the creator (current semantics kept).
+        let cleared = try await write.updateEntry(
+            ledgerId: ledgerId, entryId: entryId, editorId: me,
+            draft: edit { $0.paidByUserId = nil }
+        )
+        XCTAssertEqual(cleared.paidById, "device-a", "nil payer falls back to the creator")
+
+        // b. Reassign to a roster member — this device, whose membership
+        //    the earlier successful edits seeded.
+        let moved = try await write.updateEntry(
+            ledgerId: ledgerId, entryId: entryId, editorId: me,
+            draft: edit { $0.paidByUserId = me }
+        )
+        XCTAssertEqual(moved.paidById, me)
+    }
+
+    /// 存量 recovery (AC4's 研发侧 half): a pre-fix entry paid by this
+    /// device's own identity reads 分摊 0.00; the user-action recovery —
+    /// re-edit once — saves, keeps the payer, seeds the roster, and the
+    /// entry's share is full again. No entry data rewritten beyond the
+    /// edit itself, no new in-app entry point.
+    func testLegacyOwnPayerEntryEditRecoversMemberShare() async throws {
+        let database = try makeDatabase()
+        let ledgerId = try await makeLedger(database: database, ownerId: "device-a")
+        let write = LocalJournalWriteRepository(database: database)
+        let accounts = try await accounts(ledgerId: ledgerId, database: database)
+        let food = try XCTUnwrap(accounts.first { $0.code == "food" })
+        let pocket = try XCTUnwrap(accounts.first { $0.code == "defaultAccount" })
+        let me = LocalIdentity.userId
+        let legacyId = try await seedLegacyEntry(
+            database: database, ledgerId: ledgerId, foodId: food.id, pocketId: pocket.id,
+            entryNo: 1, amountCents: 10_000, creatorId: me, payerId: me
+        )
+
+        // Before: the legacy shape shares zero against the foreign-only
+        // roster — the reported 0.00.
+        let rosterBefore = try await memberUserIds(ledgerId: ledgerId, database: database)
+        XCTAssertEqual(rosterBefore, ["device-a"])
+        let before = try await write.entry(id: legacyId, ledgerId: ledgerId)
+        XCTAssertEqual(memberShareCents(before, roster: rosterBefore), 0)
+
+        // The recovery edit: everything echoed back (the edit form's
+        // shape) — and it must go through.
+        var recovery = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 100)
+        recovery.paidByUserId = me
+        let saved = try await write.updateEntry(
+            ledgerId: ledgerId, entryId: legacyId, editorId: me, draft: recovery
+        )
+        XCTAssertEqual(saved.paidById, me, "the recovery edit keeps the payer")
+        XCTAssertEqual(saved.valueCents, 10_000)
+        let rosterAfter = try await memberUserIds(ledgerId: ledgerId, database: database)
+        XCTAssertEqual(rosterAfter, ["device-a", me], "the recovery edit seeded this device")
+        let share = memberShareCents(saved, roster: rosterAfter)
+        XCTAssertEqual(share, 10_000, "the legacy entry counts in full after the recovery")
+        XCTAssertFalse(saved.shareLeavesHeadline(share), "the 分摊 0.00 caption is gone")
+    }
+
+    /// The balance adjustment (mac 触面): `setBalance` stamps the actor
+    /// as the adjustment's payer — on a foreign-owned ledger the actor's
+    /// membership comes from the seed inside `createEntry`, so the
+    /// adjustment posts instead of throwing on the roster check.
+    func testSecondDeviceBalanceAdjustmentPosts() async throws {
+        let database = try makeDatabase()
+        let ledgerId = try await makeLedger(database: database, ownerId: "device-a")
+        let write = LocalJournalWriteRepository(database: database)
+        let accounts = try await accounts(ledgerId: ledgerId, database: database)
+        let pocket = try XCTUnwrap(accounts.first { $0.code == "defaultAccount" })
+        let me = LocalIdentity.userId
+
+        let (adjusted, entry) = try await write.setBalance(
+            ledgerId: ledgerId, accountId: pocket.id, balance: 88,
+            date: nil, memo: nil, actorId: me
+        )
+        XCTAssertTrue(adjusted)
+        XCTAssertEqual(try XCTUnwrap(entry).paidById, me)
+        let roster = try await memberUserIds(ledgerId: ledgerId, database: database)
+        XCTAssertEqual(roster, ["device-a", me])
+    }
+
+    /// The convergence matrix (AC3's L1): A 记、B 记 in one ledger — the
+    /// member share totals are the SAME full-value figure either device
+    /// computes (the roster is the ledger's, not the viewer's), and the
+    /// viewer share is deterministic: the payer carries their own entry
+    /// in full, the other device's viewer sees 0, a tagged entry across
+    /// both splits evenly and still sums to full.
+    func testMemberShareConvergenceAcrossBothDevices() async throws {
+        let database = try makeDatabase()
+        let ledgerId = try await makeLedger(database: database, ownerId: "device-a")
+        let write = LocalJournalWriteRepository(database: database)
+        let accounts = try await accounts(ledgerId: ledgerId, database: database)
+        let food = try XCTUnwrap(accounts.first { $0.code == "food" })
+        let pocket = try XCTUnwrap(accounts.first { $0.code == "defaultAccount" })
+        let me = LocalIdentity.userId
+
+        // Device A's entry (untagged, payer = its owner identity) and
+        // this device's — the second write seeds B's membership.
+        let aEntryId = try await seedLegacyEntry(
+            database: database, ledgerId: ledgerId, foodId: food.id, pocketId: pocket.id,
+            entryNo: 1, amountCents: 10_000, creatorId: "device-a", payerId: "device-a"
+        )
+        let bEntry = try await write.createEntry(
+            ledgerId: ledgerId, creatorId: me,
+            draft: draft(debitAccount: food.id, creditAccount: pocket.id, amount: 30)
+        )
+        let roster = try await memberUserIds(ledgerId: ledgerId, database: database)
+        XCTAssertEqual(roster, ["device-a", me])
+        let aEntry = try await write.entry(id: aEntryId, ledgerId: ledgerId)
+
+        XCTAssertEqual(memberShareCents(aEntry, roster: roster), 10_000,
+                       "device A's entry counts in full on either device")
+        XCTAssertEqual(memberShareCents(bEntry, roster: roster), 3_000,
+                       "device B's entry counts in full on either device")
+
+        // Viewer share: per-device determinism, same entry, same roster.
+        XCTAssertEqual(LocalAggregation.viewerShareCents(
+            lines: aEntry.lines, participantUserIds: [], paidById: aEntry.paidById,
+            viewerUserId: "device-a"
+        ), 10_000, "the payer carries their own entry in full")
+        XCTAssertEqual(LocalAggregation.viewerShareCents(
+            lines: aEntry.lines, participantUserIds: [], paidById: aEntry.paidById,
+            viewerUserId: me
+        ), 0, "the other device's viewer carries none of it")
+        XCTAssertEqual(LocalAggregation.viewerShareCents(
+            lines: bEntry.lines, participantUserIds: [], paidById: bEntry.paidById,
+            viewerUserId: me
+        ), 3_000)
+        XCTAssertEqual(LocalAggregation.viewerShareCents(
+            lines: bEntry.lines, participantUserIds: [], paidById: bEntry.paidById,
+            viewerUserId: "device-a"
+        ), 0)
+
+        // A tagged entry across both devices: member share sums to full,
+        // each device's slice is the even half.
+        var tagged = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 20)
+        tagged.participantUserIds = ["device-a", me]
+        let taggedEntry = try await write.createEntry(
+            ledgerId: ledgerId, creatorId: me, draft: tagged
+        )
+        XCTAssertEqual(memberShareCents(taggedEntry, roster: roster), 2_000)
+        XCTAssertEqual(LocalAggregation.viewerShareCents(
+            lines: taggedEntry.lines,
+            participantUserIds: taggedEntry.participants?.map(\.userId) ?? [],
+            paidById: taggedEntry.paidById,
+            viewerUserId: me
+        ), 1_000)
+        XCTAssertEqual(LocalAggregation.viewerShareCents(
+            lines: taggedEntry.lines,
+            participantUserIds: taggedEntry.participants?.map(\.userId) ?? [],
+            paidById: taggedEntry.paidById,
+            viewerUserId: "device-a"
+        ), 1_000)
     }
 }

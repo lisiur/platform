@@ -139,6 +139,28 @@ nonisolated enum LocalJournalValidation {
         return paidByUserId
     }
 
+    /// The update path's payer resolution — the server's `paidByIdUpdate`
+    /// ternary (journal.service), which the local path was missing: a
+    /// payer equal to the entry's STORED one is kept WITHOUT the roster
+    /// check. Echoing history back is not a reassignment, so a payer
+    /// outside the current roster doesn't block every future edit of the
+    /// entry (edit forms echo the stored payer back — including the 存量
+    /// fallback payers this device's own earlier writes left outside the
+    /// roster). A different explicit payer is roster-checked like create;
+    /// nil (or empty) falls back to the creator — both unchanged.
+    static func paidByIdForUpdate(
+        _ paidByUserId: String?,
+        storedPayerId: String?,
+        creatorId: String,
+        roster: Set<String>
+    ) throws -> String? {
+        guard let paidByUserId, !paidByUserId.isEmpty else { return creatorId }
+        if paidByUserId == storedPayerId {
+            return storedPayerId
+        }
+        return try paidById(paidByUserId, creatorId: creatorId, roster: roster)
+    }
+
     /// The entry memo's schema bound.
     static func memo(_ memo: String?) throws -> String? {
         guard let memo else { return nil }
