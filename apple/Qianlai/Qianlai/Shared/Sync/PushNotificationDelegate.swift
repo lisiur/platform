@@ -142,6 +142,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         register()
+        activateSyncEngineAtLaunch()
+    }
+
+    /// W1 (ISSUE-224): the engine's fetch is latched on the app
+    /// ACTIVATION notification — and a cold start fires that exactly
+    /// once, long before SwiftUI's `.task` gets through
+    /// `restoreSession`. Creating the engine HERE (before the
+    /// activation lands) lets the engine itself consume the cold-start
+    /// trigger and run a real startup fetch, so data other devices
+    /// wrote while this Mac was closed is visible without switching
+    /// apps. The local database is opened synchronously in `App.init`,
+    /// so it is ready by the time this delegate callback runs; the
+    /// `.task` activation stays as the idempotent fallback (activate()
+    /// re-enters to just tick()).
+    private func activateSyncEngineAtLaunch() {
+        // The tab-shell demo harness must stay engine-free (the same
+        // gate the .task path uses).
+        guard !ProcessInfo.processInfo.isTabShellDemo else { return }
+        // Install the widget reload hook BEFORE activation — the
+        // engine's fetched events call it the moment the startup fetch
+        // lands content.
+        WidgetSyncReloadHook.reload = { WidgetSync.reloadTimelines() }
+        guard let database = LocalStoreGateway.shared.database else {
+            CloudSyncEngine.logLine(
+                "activate: database unavailable at didFinishLaunching (falling back to task path)"
+            )
+            return
+        }
+        CloudSyncEngine.shared.activate(database: database)
+        CloudSyncEngine.logLine("activate: cold-start fetch path armed (didFinishLaunching)")
     }
 
     private func register() {

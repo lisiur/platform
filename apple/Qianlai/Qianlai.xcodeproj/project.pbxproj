@@ -70,6 +70,7 @@
 				CloudSync/CloudSyncMapping.swift,
 				CloudSync/CloudSyncOutbox.swift,
 				CloudSync/CloudSyncStatus.swift,
+				CloudSync/DatabaseChangeProbe.swift,
 				CloudSync/SyncTombstone.swift,
 				CloudSync/SweepAuthority.swift,
 				LocalStore/LocalAggregation.swift,

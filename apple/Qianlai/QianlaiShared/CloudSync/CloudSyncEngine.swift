@@ -160,15 +160,65 @@ final class CloudSyncEngine: NSObject {
         status.update(.idle)
         Task { await fullEnqueueAtLaunch() }
         tick()
+        #if os(macOS)
+        startChangeProbe()
+        #endif
     }
+
+    /// The engine's CloudKit database (nil before activation) — the
+    /// macOS probe's own-token database diff rides it.
+    var syncDatabase: CKDatabase? {
+        syncEngine?.database
+    }
+
+    /// The probe tick's gate inputs (`DatabaseChangeProbe.shouldProbeNow`
+    /// consumes them): engine + local database up, the live flags for
+    /// the manual pass, the ghost sweep, and the iCloud availability.
+    var probeGateInputs: (
+        engineActive: Bool,
+        manualPassRunning: Bool,
+        sweepArmed: Bool,
+        icloudUnavailable: Bool
+    ) {
+        (
+            engineActive: syncEngine != nil && database != nil,
+            manualPassRunning: isRunningManualPass,
+            sweepArmed: sweep.isArmed,
+            icloudUnavailable: status.state == .icloudUnavailable
+        )
+    }
+
+#if os(macOS)
+    /// The passive-change probe (ISSUE-224) — nil on iOS (the whole
+    /// probe is macOS-only) and before the first activation.
+    private var probe: DatabaseChangeProbe?
+
+    /// Assembles and starts the probe (macOS only): the engine's own
+    /// fetch latches on push arrival and app activation, and neither is
+    /// guaranteed while the Mac app sits frontmost — the probe's
+    /// 15-second own-token database diff is the fetch trigger that
+    /// ignores both. One probe per activation; `resetSyncState` stops
+    /// it and this path re-arms (all probe state is memory-only,
+    /// re-seeded per activation — R1 untouched).
+    private func startChangeProbe() {
+        guard probe == nil else { return }
+        let started = DatabaseChangeProbe(engine: self)
+        probe = started
+        started.start()
+    }
+#endif
 
     /// The diagnostics surface's manual pass (user-initiated, NOT an
     /// automatic fallback): drain the write-path outbox, send pending
-    /// changes, fetch the other devices' changes — the same work a
-    /// scheduled pass performs. Triage value: if a manual pass lands the
-    /// other device's entry, delivery works and only the push channel
-    /// is broken; if it doesn't, the CloudKit layer itself needs the
-    /// full `[cloudsync]` log.
+    /// changes, then fetch the other devices' changes THROUGH THE PROBE
+    /// (ISSUE-224) — the engine's `fetchChanges()` silently no-ops
+    /// unless its internal latch is set, so a manual pass's fetch half
+    /// was often a no-op; the probe's own-token database diff reaches
+    /// the server regardless, which restores the triage inference
+    /// "manual pass landed it ⇒ delivery works". Triage value: if a
+    /// manual pass lands the other device's entry, delivery works and
+    /// only the push channel is broken; if it doesn't, the CloudKit
+    /// layer itself needs the full `[cloudsync]` log.
     private var isRunningManualPass = false
 
     func syncNow() {
@@ -181,8 +231,17 @@ final class CloudSyncEngine: NSObject {
             defer { Task { @MainActor in self?.isRunningManualPass = false } }
             guard let self else { return }
             do {
+                #if os(macOS)
+                // Sends first, then the probe's database-diff pass
+                // (the fetch half) — see the doc comment above.
+                try await self.syncEngine?.sendChanges()
+                await self.probe?.manualPass()
+                #else
+                // iOS keeps the original pass shape — zero behavior
+                // change on the platform whose push channel works.
                 try await self.syncEngine?.fetchChanges()
                 try await self.syncEngine?.sendChanges()
+                #endif
                 await MainActor.run { self.status.update(.idle) }
                 Self.logLine("sync now: pass finished")
             } catch {
@@ -204,6 +263,13 @@ final class CloudSyncEngine: NSObject {
     func resetSyncState() {
         Self.logLine("reset: wiping engine state (full re-fetch + re-send)")
         syncEngine = nil
+        #if os(macOS)
+        // The probe rides the engine's lifetime: stop it; the
+        // re-activation below assembles a fresh one (its tokens were
+        // memory-only, so a fresh seed is automatic).
+        probe?.stop()
+        probe = nil
+        #endif
         if let url = Self.stateFileURL {
             do {
                 try FileManager.default.removeItem(at: url)
@@ -931,6 +997,174 @@ final class CloudSyncEngine: NSObject {
         _ = try? LocalRealAccountRow.deleteOne(db, key: recordName)
         _ = try? LocalAttachmentRow.deleteOne(db, key: recordName)
     }
+
+    // MARK: - Shared landing path (the engine's fetched events AND the
+    // macOS DatabaseChangeProbe's own-token fetches — ISSUE-224)
+
+    /// Applies one fetched record-zone batch and posts its UI
+    /// notification — the ONE landing path for every fetch delivery,
+    /// engine event or probe. Extraction of the former
+    /// `fetchedRecordZoneChanges` handler body (behavior-preserving —
+    /// the existing `CloudSyncTests` are the regression gate):
+    /// tombstone gate, parents-before-children multi-round retry, the
+    /// sweep observe gate, the change-tag registry archive, the
+    /// delete propagation, the exactly-once per-batch notification
+    /// (《本地账本同步一致性》's passive-batch invariant, delete-only
+    /// batches included), and the registry/widget refresh.
+    func applyFetchedRecordBatch(
+        modifications: [CKRecord],
+        deletions: [CKRecord.ID]
+    ) async {
+        guard let database else { return }
+        do {
+            try await database.writer.write { db in
+                // The tombstone set rides the batch: a replayed
+                // record of a deleted ledger (and its direct
+                // children) must not resurrect — the zone deletion
+                // may still be in flight while the fetch runs.
+                let tombstones = try SyncTombstone.allIds(db)
+                if !tombstones.isEmpty {
+                    Self.logLine("tombstones active: \(tombstones.count)")
+                }
+                // Parents-before-children ordering + multi-round
+                // retry: CloudKit does NOT order modifications
+                // parent-first, and the local store's FK
+                // constraints reject a child whose parent row
+                // hasn't landed yet (the observed 账本同步了但条目
+                // 没有的 cause — a swallowed FK error lost the
+                // record for good, since the engine considers the
+                // batch delivered). Each round applies what it
+                // can; parents landing let their children through
+                // on the next round.
+                let ordered = modifications
+                    .sorted { a, b in
+                        let aIndex = Self.applyOrder.firstIndex(of: a.recordType) ?? Self.applyOrder.count
+                        let bIndex = Self.applyOrder.firstIndex(of: b.recordType) ?? Self.applyOrder.count
+                        if aIndex != bIndex { return aIndex < bIndex }
+                        return a.recordID.recordName < b.recordID.recordName
+                    }
+                var remaining = ordered
+                var rounds = 0
+                var lastErrors: [String: Error] = [:]
+                while !remaining.isEmpty, rounds < 5 {
+                    rounds += 1
+                    var failed: [CKRecord] = []
+                    for record in remaining {
+                        do {
+                            // The ghost sweep's collection arm
+                            // (ISSUE-167): while armed, a child
+                            // record of a judged entry is OBSERVED
+                            // into the inventory and skipped — the
+                            // re-fetch must not resurrect the very
+                            // orphans the sweep is about to delete
+                            // (the sender never receives an echo of
+                            // its own deletions, so an applied
+                            // orphan would sit in the local store
+                            // forever). Everything else applies
+                            // normally.
+                            if sweep.observeAndSkipIfJudged(record) {
+                                Self.logLine(
+                                    "sweep: observed (apply skipped) \(record.recordType)/\(record.recordID.recordName)"
+                                )
+                                continue
+                            }
+                            try Self.applyRecord(record, db: db, tombstones: tombstones)
+                            // Registry (v6): archive the server's
+                            // copy — its change tag is what makes
+                            // the provider send future edits of
+                            // this record update-shaped (a tagless
+                            // send of an existing recordName is
+                            // rejected `serverRecordChanged` with
+                            // no mergeable copy, and the edit
+                            // silently died — the 分类名不同步
+                            // root cause). The in-memory cache
+                            // rides along for this session.
+                            if let archive = LocalSyncedRecordRow.archive(record) {
+                                serverRecords.set(record)
+                                try SyncedRecord.mark(
+                                    recordName: record.recordID.recordName,
+                                    recordType: record.recordType,
+                                    serverRecord: archive,
+                                    db: db
+                                )
+                            }
+                        } catch {
+                            failed.append(record)
+                            lastErrors[record.recordID.recordName] = error
+                        }
+                    }
+                    let progressed = failed.count < remaining.count
+                    remaining = failed
+                    if rounds > 1, !progressed { break }
+                }
+                if !remaining.isEmpty {
+                    Self.logLine(
+                        "fetch apply: \(remaining.count) records still failing after \(rounds) rounds [types: \(remaining.map(\.recordType).joined(separator: ","))]"
+                    )
+                    for record in remaining {
+                        let error = lastErrors[record.recordID.recordName]
+                            .map { String(describing: $0) } ?? "unknown"
+                        Self.logLine(
+                            "fetch apply failure: \(record.recordType)/\(record.recordID.recordName): \(error)"
+                        )
+                    }
+                }
+                for deletion in deletions {
+                    Self.applyDeletion(recordID: deletion, db: db)
+                }
+            }
+            let ledgerCount = (try? await LocalStoreGateway.shared.ledgerRepository?.ledgerIds()) ?? nil
+            Self.logLine("applied fetched batch: ledgers now \(ledgerCount?.count ?? -1)")
+            // 无感拉取的 UI 侧：one post per batch — mounted stores
+            // for this ledger re-read and update live. The batch's
+            // zone is read off the batch's own records (CKSyncEngine
+            // delivers this event per zone, and the probe fetches one
+            // zone at a time, so modifications and deletions always
+            // share it) — a delete-only batch notifies too (ISSUE-173).
+            if let batchZoneID = modifications.first?.recordID.zoneID
+                ?? deletions.first?.zoneID {
+                Self.postLocalDataChange(zoneID: batchZoneID)
+            }
+            // Another device may have created a ledger (its ledger
+            // record just landed) — refresh the routing registry
+            // and the widget mirror so the switcher sees it.
+            await LocalStoreGateway.shared.refreshRegistry()
+            WidgetSyncReloadHook.reload()
+        } catch {
+            status.update(.error, message: error.localizedDescription)
+        }
+    }
+
+    /// Applies zone-level deletions (tombstone + FK-cascading ledger
+    /// wipe, registry/widget refresh, one notification) — the ONE
+    /// path for every zone-deletion delivery, engine event or probe
+    /// (ISSUE-224). Extraction of the former `fetchedDatabaseChanges`
+    /// deletion block (behavior-preserving).
+    func applyZoneDeletions(_ zoneIDs: [CKRecordZone.ID]) async {
+        guard let database, !zoneIDs.isEmpty else { return }
+        do {
+            try await database.writer.write { db in
+                for zoneID in zoneIDs {
+                    guard let ledgerId = Self.ledgerId(fromZoneName: zoneID.zoneName) else {
+                        continue
+                    }
+                    // Tombstone first — a replayed ledger record
+                    // from this zone must not resurrect.
+                    try SyncTombstone.record(ledgerId: ledgerId).insert(db)
+                    // The ledger row's FK cascade wipes members,
+                    // accounts, entries, lines, participants,
+                    // projects, and budgets with it.
+                    _ = try LocalLedgerRow.deleteOne(db, key: ledgerId)
+                }
+            }
+            Self.logLine("applied zone deletions: \(zoneIDs.count)")
+            await LocalStoreGateway.shared.refreshRegistry()
+            WidgetSyncReloadHook.reload()
+            LocalDataChangeCenter.post(ledgerId: Self.ledgerId(fromZoneName: zoneIDs[0].zoneName) ?? "")
+        } catch {
+            status.update(.error, message: error.localizedDescription)
+        }
+    }
 }
 
 /// A tiny Sendable locked dictionary for the provider's type map.
@@ -1084,126 +1318,10 @@ extension CloudSyncEngine: CKSyncEngineDelegate {
             Self.logLine(
                 "fetched: \(event.modifications.count) modifications, \(event.deletions.count) deletions [types: \(event.modifications.map(\.record.recordType).joined(separator: ","))]"
             )
-            if let database {
-                do {
-                    try await database.writer.write { db in
-                        // The tombstone set rides the batch: a replayed
-                        // record of a deleted ledger (and its direct
-                        // children) must not resurrect — the zone deletion
-                        // may still be in flight while the fetch runs.
-                        let tombstones = try SyncTombstone.allIds(db)
-                        if !tombstones.isEmpty {
-                            Self.logLine("tombstones active: \(tombstones.count)")
-                        }
-                        // Parents-before-children ordering + multi-round
-                        // retry: CloudKit does NOT order modifications
-                        // parent-first, and the local store's FK
-                        // constraints reject a child whose parent row
-                        // hasn't landed yet (the observed 账本同步了但条目
-                        // 没有的 cause — a swallowed FK error lost the
-                        // record for good, since the engine considers the
-                        // batch delivered). Each round applies what it
-                        // can; parents landing let their children through
-                        // on the next round.
-                        let ordered = event.modifications
-                            .map(\.record)
-                            .sorted { a, b in
-                                let aIndex = Self.applyOrder.firstIndex(of: a.recordType) ?? Self.applyOrder.count
-                                let bIndex = Self.applyOrder.firstIndex(of: b.recordType) ?? Self.applyOrder.count
-                                if aIndex != bIndex { return aIndex < bIndex }
-                                return a.recordID.recordName < b.recordID.recordName
-                            }
-                        var remaining = ordered
-                        var rounds = 0
-                        var lastErrors: [String: Error] = [:]
-                        while !remaining.isEmpty, rounds < 5 {
-                            rounds += 1
-                            var failed: [CKRecord] = []
-                            for record in remaining {
-                                do {
-                                    // The ghost sweep's collection arm
-                                    // (ISSUE-167): while armed, a child
-                                    // record of a judged entry is OBSERVED
-                                    // into the inventory and skipped — the
-                                    // re-fetch must not resurrect the very
-                                    // orphans the sweep is about to delete
-                                    // (the sender never receives an echo of
-                                    // its own deletions, so an applied
-                                    // orphan would sit in the local store
-                                    // forever). Everything else applies
-                                    // normally.
-                                    if sweep.observeAndSkipIfJudged(record) {
-                                        Self.logLine(
-                                            "sweep: observed (apply skipped) \(record.recordType)/\(record.recordID.recordName)"
-                                        )
-                                        continue
-                                    }
-                                    try Self.applyRecord(record, db: db, tombstones: tombstones)
-                                    // Registry (v6): archive the server's
-                                    // copy — its change tag is what makes
-                                    // the provider send future edits of
-                                    // this record update-shaped (a tagless
-                                    // send of an existing recordName is
-                                    // rejected `serverRecordChanged` with
-                                    // no mergeable copy, and the edit
-                                    // silently died — the 分类名不同步
-                                    // root cause). The in-memory cache
-                                    // rides along for this session.
-                                    if let archive = LocalSyncedRecordRow.archive(record) {
-                                        serverRecords.set(record)
-                                        try SyncedRecord.mark(
-                                            recordName: record.recordID.recordName,
-                                            recordType: record.recordType,
-                                            serverRecord: archive,
-                                            db: db
-                                        )
-                                    }
-                                } catch {
-                                    failed.append(record)
-                                    lastErrors[record.recordID.recordName] = error
-                                }
-                            }
-                            let progressed = failed.count < remaining.count
-                            remaining = failed
-                            if rounds > 1, !progressed { break }
-                        }
-                        if !remaining.isEmpty {
-                            Self.logLine(
-                                "fetch apply: \(remaining.count) records still failing after \(rounds) rounds [types: \(remaining.map(\.recordType).joined(separator: ","))]"
-                            )
-                            for record in remaining {
-                                let error = lastErrors[record.recordID.recordName]
-                                    .map { String(describing: $0) } ?? "unknown"
-                                Self.logLine(
-                                    "fetch apply failure: \(record.recordType)/\(record.recordID.recordName): \(error)"
-                                )
-                            }
-                        }
-                        for deletion in event.deletions {
-                            Self.applyDeletion(recordID: deletion.recordID, db: db)
-                        }
-                    }
-                    let ledgerCount = (try? await LocalStoreGateway.shared.ledgerRepository?.ledgerIds()) ?? nil
-                    Self.logLine("applied fetched batch: ledgers now \(ledgerCount?.count ?? -1)")
-                    // 无感拉取的 UI 侧：one post per batch — mounted stores
-                    // for this ledger re-read and update live. The batch's
-                    // zone is read off the event's own records (CKSyncEngine
-                    // delivers this event per zone, so modifications and
-                    // deletions always share it) — a delete-only batch
-                    // notifies too (ISSUE-173).
-                    if let batchZoneID = event.modifications.first?.record.recordID.zoneID
-                        ?? event.deletions.first?.recordID.zoneID {
-                        Self.postLocalDataChange(zoneID: batchZoneID)
-                    }
-                    // Another device may have created a ledger (its ledger
-                    // record just landed) — refresh the routing registry
-                    // and the widget mirror so the switcher sees it.
-                    await LocalStoreGateway.shared.refreshRegistry()
-                    WidgetSyncReloadHook.reload()
-                } catch {
-                    status.update(.error, message: error.localizedDescription)
-                }
-            }
+            await applyFetchedRecordBatch(
+                modifications: event.modifications.map(\.record),
+                deletions: event.deletions.map(\.recordID)
+            )
 
         case .sentRecordZoneChanges(let event):
             // Receipts that made it to the server clear their pending flag
@@ -1370,30 +1488,7 @@ extension CloudSyncEngine: CKSyncEngineDelegate {
             Self.logLine(
                 "database changes: \(event.modifications.count) zone modifications [\(event.modifications.map(\.zoneID.zoneName).joined(separator: ","))], \(event.deletions.count) zone deletions [\(event.deletions.map(\.zoneID.zoneName).joined(separator: ","))]"
             )
-            if let database, !event.deletions.isEmpty {
-                do {
-                    try await database.writer.write { db in
-                        for deletion in event.deletions {
-                            guard let ledgerId = Self.ledgerId(fromZoneName: deletion.zoneID.zoneName) else {
-                                continue
-                            }
-                            // Tombstone first — a replayed ledger record
-                            // from this zone must not resurrect.
-                            try SyncTombstone.record(ledgerId: ledgerId).insert(db)
-                            // The ledger row's FK cascade wipes members,
-                            // accounts, entries, lines, participants,
-                            // projects, and budgets with it.
-                            _ = try LocalLedgerRow.deleteOne(db, key: ledgerId)
-                        }
-                    }
-                    Self.logLine("applied zone deletions: \(event.deletions.count)")
-                    await LocalStoreGateway.shared.refreshRegistry()
-                    WidgetSyncReloadHook.reload()
-                    LocalDataChangeCenter.post(ledgerId: Self.ledgerId(fromZoneName: event.deletions[0].zoneID.zoneName) ?? "")
-                } catch {
-                    status.update(.error, message: error.localizedDescription)
-                }
-            }
+            await applyZoneDeletions(event.deletions.map(\.zoneID))
 
         case .sentDatabaseChanges(let event):
             Self.logLine(

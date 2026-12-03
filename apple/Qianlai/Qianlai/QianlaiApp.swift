@@ -219,7 +219,12 @@ struct QianlaiApp: App {
                     LocalStoreGateway.shared.activate()
                     // The sync engine rides the same database — iCloud
                     // availability governs only the sync, never the
-                    // local read/write paths (Q2③).
+                    // local read/write paths (Q2③). macOS cold starts
+                    // activate earlier, in applicationDidFinishLaunching
+                    // (ISSUE-224 W1: the engine must exist before the
+                    // one cold-start activation notification fires);
+                    // this call stays as the idempotent fallback —
+                    // activate() re-enters to just tick().
                     if let database = LocalStoreGateway.shared.database {
                         WidgetSyncReloadHook.reload = { WidgetSync.reloadTimelines() }
                         CloudSyncEngine.shared.activate(database: database)
