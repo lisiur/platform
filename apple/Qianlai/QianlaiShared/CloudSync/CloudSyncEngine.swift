@@ -858,12 +858,18 @@ final class CloudSyncEngine: NSObject {
 
     /// The fetched batch's UI notification (ISSUE-173): exactly one post
     /// per `fetchedRecordZoneChanges` batch, keyed by the batch's ledger
-    /// id — delete-only batches included. The profile zone and any
-    /// unknown zone post nothing. Static so the extraction seam is
-    /// assertable without a live engine.
+    /// id — delete-only batches included. Ledger zones post their ledger
+    /// id; the profile zone posts the profile zone constant (real
+    /// accounts and preferences land there — their stores reload without
+    /// an id filter, ISSUE-254); any unknown zone posts nothing. Static
+    /// so the extraction seam is assertable without a live engine.
     nonisolated static func postLocalDataChange(zoneID: CKRecordZone.ID) {
-        guard let ledgerId = ledgerId(fromZoneName: zoneID.zoneName) else { return }
-        LocalDataChangeCenter.post(ledgerId: ledgerId)
+        if let ledgerId = ledgerId(fromZoneName: zoneID.zoneName) {
+            LocalDataChangeCenter.post(ledgerId: ledgerId)
+            return
+        }
+        guard zoneID.zoneName == CloudSyncOutbox.profileZone else { return }
+        LocalDataChangeCenter.post(ledgerId: CloudSyncOutbox.profileZone)
     }
 
     /// The type dispatch behind the tombstone gate.
@@ -1116,7 +1122,9 @@ final class CloudSyncEngine: NSObject {
             let ledgerCount = (try? await LocalStoreGateway.shared.ledgerRepository?.ledgerIds()) ?? nil
             Self.logLine("applied fetched batch: ledgers now \(ledgerCount?.count ?? -1)")
             // 无感拉取的 UI 侧：one post per batch — mounted stores
-            // for this ledger re-read and update live. The batch's
+            // for this ledger re-read and update live, and the profile
+            // zone's consumers (real accounts, preferences) reload on
+            // the profile constant (ISSUE-254). The batch's
             // zone is read off the batch's own records (CKSyncEngine
             // delivers this event per zone, and the probe fetches one
             // zone at a time, so modifications and deletions always

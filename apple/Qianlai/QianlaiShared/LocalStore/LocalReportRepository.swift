@@ -658,14 +658,17 @@ nonisolated final class LocalReportRepository {
         }
     }
 
-    /// The owner's real accounts with their pockets and the asset/
-    /// liability totals — the real-accounts endpoint's local twin. Pocket
-    /// balances are the pocket account's signed all-time balance;
-    /// RealAccount.balance aggregates its pockets.
-    func realAccounts(ownerId: String, ledgerId: String) async throws -> (accounts: [RealAccount], totals: RealAccountTotals) {
+    /// All real accounts with their pockets and the asset/liability
+    /// totals — the real-accounts endpoint's local twin. Owner-agnostic
+    /// (ISSUE-254): the local store only holds this person's iCloud
+    /// data, and rows stamped by another device carry that device's
+    /// owner id — filtering by the local identity dropped exactly those
+    /// synced rows. Same scope as `LocalLedgerRepository.list()` and the
+    /// export path. Pocket balances are the pocket account's signed
+    /// all-time balance; RealAccount.balance aggregates its pockets.
+    func realAccounts(ledgerId: String) async throws -> (accounts: [RealAccount], totals: RealAccountTotals) {
         try await database.writer.read { db in
             let realRows = try LocalRealAccountRow
-                .filter(Column("owner_id") == ownerId)
                 .order(Column("created_at"))
                 .fetchAll(db)
             let pocketRows = try LocalBookAccountRow

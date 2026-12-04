@@ -857,22 +857,35 @@ extension CloudSyncTests {
         XCTAssertEqual(posted, ["led-9"], "one post, carrying the batch's ledger id")
     }
 
-    /// The profile zone (and any non-ledger zone) stays silent — the sync
+    /// The profile zone posts exactly once under the shared key,
+    /// carrying the profile zone constant (real accounts and
+    /// preferences land there — the asset tab's refresh signal,
+    /// ISSUE-254); any other unknown zone stays silent — the sync
     /// stack's own records must never drive stats reloads.
-    func testPostLocalDataChangeIgnoresNonLedgerZones() {
-        var posts = 0
+    func testPostLocalDataChangeNotifiesProfileZoneAndUnknownZonesStaySilent() {
+        var posted: [String] = []
         let observer = NotificationCenter.default.addObserver(
             forName: LocalDataChangeCenter.name, object: nil, queue: nil
-        ) { _ in posts += 1 }
+        ) { notification in
+            if let ledgerId = notification.userInfo?[LocalDataChangeCenter.ledgerIdKey] as? String {
+                posted.append(ledgerId)
+            }
+        }
         defer { NotificationCenter.default.removeObserver(observer) }
 
-        for zoneName in [CloudSyncOutbox.profileZone, "another-zone"] {
-            CloudSyncEngine.postLocalDataChange(
-                zoneID: CKRecordZone.ID(zoneName: zoneName, ownerName: CKCurrentUserDefaultName)
-            )
-        }
+        let profileZone = CKRecordZone.ID(
+            zoneName: CloudSyncOutbox.profileZone, ownerName: CKCurrentUserDefaultName
+        )
+        CloudSyncEngine.postLocalDataChange(zoneID: profileZone)
+        XCTAssertEqual(
+            posted, [CloudSyncOutbox.profileZone],
+            "the profile batch posts exactly once, carrying the profile constant"
+        )
 
-        XCTAssertEqual(posts, 0)
+        CloudSyncEngine.postLocalDataChange(
+            zoneID: CKRecordZone.ID(zoneName: "another-zone", ownerName: CKCurrentUserDefaultName)
+        )
+        XCTAssertEqual(posted, [CloudSyncOutbox.profileZone], "unknown zones stay silent")
     }
 }
 
@@ -1044,5 +1057,140 @@ extension CloudSyncTests {
         let shareAfter = try await assembledShare(rosterIds: rosterAfter)
         XCTAssertEqual(shareAfter, 10_000,
                        "the 存量 entry's share is full again — roster row only, no entry rewrite")
+    }
+}
+
+// MARK: - The profile zone's asset face (ISSUE-254: 资产跨设备同步后不显示)
+
+extension CloudSyncTests {
+    /// The asset card another device created rides the profile zone:
+    /// applying its record lands the row with the SENDER's owner id,
+    /// the batch's notification chain — the seam the engine's event
+    /// handler (and the probe's fetch) calls — posts exactly once with
+    /// the profile constant, and the owner-agnostic read side returns
+    /// the landed card with its linked pocket. A replay of the SAME
+    /// recordName is a no-op — per-recordName idempotence, one row.
+    func testProfileZoneRealAccountBatchLandsAndNotifies() async throws {
+        let database = try makeDatabase()
+        let ledgerRepository = LocalLedgerRepository(database: database)
+        let ledger = try await ledgerRepository.create(
+            name: "对端账本", description: nil, currency: "CNY",
+            seedStarterAccounts: false, ownerId: "device-a"
+        )
+        let ledgerId = ledger.id
+        let timestamp = LocalValues.timestamp(from: Date(timeIntervalSince1970: 1_760_000_000))
+
+        // The wire shape: device B stamped its own owner id — the row
+        // that the owner-filtered read side used to drop.
+        let profileZone = CKRecordZone.ID(
+            zoneName: CloudSyncOutbox.profileZone, ownerName: CKCurrentUserDefaultName
+        )
+        let record = CloudSyncMapping.encode(
+            LocalRealAccountRow(
+                id: "real-device-b", ownerId: "device-b", name: "招商卡",
+                type: "asset", status: "active", icon: "💳", meta: nil,
+                createdAt: timestamp, updatedAt: timestamp
+            ),
+            zoneID: profileZone
+        )
+        for _ in 0..<2 {
+            try await database.writer.write { db in
+                try CloudSyncEngine.applyRecord(record, db: db, tombstones: [])
+            }
+        }
+
+        // The pocket this device already has, linked to the landed real
+        // account — the FK chain the read side resolves.
+        try await database.writer.write { db in
+            try LocalBookAccountRow(
+                id: "pocket-b", ledgerId: ledgerId, name: "招行口袋", code: nil,
+                type: "asset", sortOrder: 5, parentId: nil, status: "active",
+                icon: nil, flags: "[]", meta: nil, realAccountId: "real-device-b",
+                createdAt: timestamp, updatedAt: timestamp
+            ).insert(db)
+        }
+
+        var posts: [String] = []
+        let observer = NotificationCenter.default.addObserver(
+            forName: LocalDataChangeCenter.name, object: nil, queue: nil
+        ) { notification in
+            if let postedLedger = notification.userInfo?[LocalDataChangeCenter.ledgerIdKey] as? String {
+                posts.append(postedLedger)
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        CloudSyncEngine.postLocalDataChange(zoneID: profileZone)
+
+        XCTAssertEqual(
+            posts, [CloudSyncOutbox.profileZone],
+            "the profile batch posts exactly once, carrying the profile constant"
+        )
+        let reportRepository = LocalReportRepository(database: database)
+        let (accounts, totals) = try await reportRepository.realAccounts(ledgerId: ledgerId)
+        XCTAssertEqual(accounts.count, 1, "the replay added nothing — one card")
+        XCTAssertEqual(accounts.first?.name, "招商卡")
+        XCTAssertEqual(accounts.first?.type, .asset)
+        XCTAssertEqual(accounts.first?.pockets.map(\.id), ["pocket-b"],
+                       "the landed card resolves its pocket on this device")
+        XCTAssertEqual(totals.assets, 0.0)
+    }
+
+    /// Cross-device real-account maintenance (ISSUE-254): rename,
+    /// archive, and delete records applied from the other device's wire
+    /// shape propagate to the owner-agnostic read side — the device B
+    /// lifecycle lands here without any owner filtering.
+    func testRealAccountRecordApplyPropagatesToReadSide() async throws {
+        let database = try makeDatabase()
+        let ledgerRepository = LocalLedgerRepository(database: database)
+        let ledger = try await ledgerRepository.create(
+            name: "维护账本", description: nil, currency: "CNY",
+            seedStarterAccounts: false, ownerId: "device-a"
+        )
+        let ledgerId = ledger.id
+        let reportRepository = LocalReportRepository(database: database)
+        let profileZone = CKRecordZone.ID(
+            zoneName: CloudSyncOutbox.profileZone, ownerName: CKCurrentUserDefaultName
+        )
+        let timestamp = LocalValues.timestamp(from: Date(timeIntervalSince1970: 1_760_000_000))
+
+        func record(name: String, status: String) -> CKRecord {
+            CloudSyncMapping.encode(
+                LocalRealAccountRow(
+                    id: "real-device-b", ownerId: "device-b", name: name,
+                    type: "asset", status: status, icon: "💳", meta: nil,
+                    createdAt: timestamp, updatedAt: timestamp
+                ),
+                zoneID: profileZone
+            )
+        }
+        func apply(_ record: CKRecord) async throws {
+            try await database.writer.write { db in
+                try CloudSyncEngine.applyRecord(record, db: db, tombstones: [])
+            }
+        }
+
+        // Land → rename → archive: each wire shape lands and reads back.
+        try await apply(record(name: "招商卡", status: "active"))
+        var (accounts, _) = try await reportRepository.realAccounts(ledgerId: ledgerId)
+        XCTAssertEqual(accounts.map(\.name), ["招商卡"])
+
+        try await apply(record(name: "招行主卡", status: "active"))
+        (accounts, _) = try await reportRepository.realAccounts(ledgerId: ledgerId)
+        XCTAssertEqual(accounts.map(\.name), ["招行主卡"])
+
+        try await apply(record(name: "招行主卡", status: "archived"))
+        (accounts, _) = try await reportRepository.realAccounts(ledgerId: ledgerId)
+        XCTAssertEqual(accounts.map(\.status), ["archived"])
+
+        // The delete-only half: the same recordName deleted on the
+        // other device disappears here too.
+        try await database.writer.write { db in
+            CloudSyncEngine.applyDeletion(
+                recordID: CKRecord.ID(recordName: "real-device-b", zoneID: profileZone),
+                db: db
+            )
+        }
+        let (empty, _) = try await reportRepository.realAccounts(ledgerId: ledgerId)
+        XCTAssertTrue(empty.isEmpty)
     }
 }

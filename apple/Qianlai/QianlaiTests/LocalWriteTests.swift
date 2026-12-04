@@ -498,16 +498,42 @@ final class LocalWriteTests: XCTestCase {
         let realId = try await write.createRealAccount(
             ownerId: "me", name: "工资卡", type: .asset, icon: "💳", meta: nil
         )
-        let (realAccounts, totals) = try await reportRepository.realAccounts(ownerId: "me", ledgerId: ledgerId)
+        let (realAccounts, totals) = try await reportRepository.realAccounts(ledgerId: ledgerId)
         XCTAssertEqual(realAccounts.count, 1)
         XCTAssertEqual(realAccounts[0].name, "工资卡")
         XCTAssertEqual(totals.assets, 0.0)
         try await write.updateRealAccount(id: realId, name: "主卡", status: nil, icon: nil, meta: nil)
-        let renamed = try await reportRepository.realAccounts(ownerId: "me", ledgerId: ledgerId)
+        let renamed = try await reportRepository.realAccounts(ledgerId: ledgerId)
         XCTAssertEqual(renamed.accounts[0].name, "主卡")
         try await write.deleteRealAccount(id: realId)
-        let empty = try await reportRepository.realAccounts(ownerId: "me", ledgerId: ledgerId)
+        let empty = try await reportRepository.realAccounts(ledgerId: ledgerId)
         XCTAssertTrue(empty.accounts.isEmpty)
+    }
+
+    /// Owner-agnostic read side (ISSUE-254 资产跨设备同步后不显示):
+    /// a real account stamped by the other device (external owner
+    /// literal id) and one stamped by this process's identity BOTH come
+    /// back, created_at order preserved, totals unperturbed — the
+    /// second-device shape per 《LocalIdentity 测试缝》: external
+    /// literal id + the local process identity, no identity reset.
+    func testRealAccountsOwnerAgnostic() async throws {
+        let database = try makeDatabase()
+        let ledgerId = try await makeLedger(database: database)
+        let write = LocalSettingsWriteRepository(database: database)
+        let reportRepository = LocalReportRepository(database: database)
+        try await write.createRealAccount(
+            ownerId: "device-b", name: "招商卡", type: .asset, icon: "💳", meta: nil
+        )
+        try await write.createRealAccount(
+            ownerId: LocalIdentity.userId, name: "工资卡", type: .asset, icon: "💰", meta: nil
+        )
+        let (realAccounts, totals) = try await reportRepository.realAccounts(ledgerId: ledgerId)
+        XCTAssertEqual(realAccounts.count, 2, "both owners' cards are visible")
+        XCTAssertEqual(
+            Set(realAccounts.map(\.name)), ["招商卡", "工资卡"],
+            "the external-owner card is no longer filtered out"
+        )
+        XCTAssertEqual(totals.assets, 0.0, "totals 口径 unchanged — empty pockets sum to zero")
     }
 
     /// 分类改名跨设备同步 (ISSUE-141 field report: 分类名修改没有互相同步):

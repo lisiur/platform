@@ -13,8 +13,12 @@ import Foundation
 ///
 /// Posting rules: ONE post per fetched batch (never per record), posted
 /// after the write transaction commits; local writes don't post (their
-/// stores already reload directly). Stores filter by ledger id and
-/// ignore notifications for ledgers they aren't showing.
+/// stores already reload directly). The payload is the batch zone's
+/// ledger id under `ledgerIdKey`; the profile zone (real accounts,
+/// preferences — ISSUE-254) posts the profile zone constant instead, so
+/// its consumers reload without an id filter. Ledger-scoped stores
+/// filter by ledger id and ignore notifications for ledgers they aren't
+/// showing.
 nonisolated enum LocalDataChangeCenter {
     nonisolated static let name = Notification.Name("qianlai.localDataDidChange")
 
