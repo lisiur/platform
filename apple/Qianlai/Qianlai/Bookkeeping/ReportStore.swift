@@ -135,7 +135,8 @@ final class ReportStore {
     /// fetch, cleared on failure (guests 403; callers gate the card the
     /// same way as the budget card). Annual, so it re-aims on neither the
     /// month stepper nor the windowed reloads — only on ledger change,
-    /// pull-to-refresh, posting, and the settings page's writes.
+    /// pull-to-refresh, posting, the settings page's writes, and
+    /// passive-sync landings (the sink's refresh, ISSUE-175).
     private(set) var categoryBudget: CategoryBudgetReport?
 
     /// Month the budget card summarizes; nil follows the current month
@@ -245,7 +246,12 @@ final class ReportStore {
 
     /// 无感拉取: fetched changes for the loaded ledger → bump the journal
     /// epoch (coalesced, ISSUE-173) so the epoch-driven surfaces recalc,
-    /// then re-read every report this store serves.
+    /// then re-read every report this store serves: `load` covers the
+    /// budget card, and the calls after it cover the faces `load` misses —
+    /// the category budget card, the windowed reports, and the widget's
+    /// month snapshot (that one skipped when a live stats surface is
+    /// already republishing it via the epoch bump). All local reads for a
+    /// local ledger, no network beyond what the fetches already did.
     private func observeLocalDataChanges() {
         localDataChangeCancellable = LocalDataChangeCenter.publisher
             .receive(on: DispatchQueue.main)
@@ -256,6 +262,9 @@ final class ReportStore {
                     guard let current = self.ledgerId, current == changeLedgerId else { return }
                     self.scheduleEpochBump()
                     await self.load(ledgerId: current)
+                    await self.refreshCategoryBudget()
+                    await self.reloadWindowed()
+                    await self.refreshWidgetSnapshot(ledgerId: current)
                 }
             }
     }
