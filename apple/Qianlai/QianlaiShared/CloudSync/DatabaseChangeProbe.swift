@@ -139,9 +139,6 @@ final class DatabaseChangeProbe {
         return .idle
     }
 
-#if os(macOS)
-    // MARK: - Runtime half (macOS only; assembled by the engine)
-
     /// Ordered, de-duplicated queue merge: a zone pending from a
     /// failed fetch stays pending; the same zone reported again is not
     /// queued twice.
@@ -156,6 +153,75 @@ final class DatabaseChangeProbe {
         }
         return merged
     }
+
+    /// One page of the probe's server diff, normalized to an owned
+    /// value type. The SDK's `DatabaseChange.Modification` / `.Deletion`
+    /// have no public initializers and `CKServerChangeToken` is opaque
+    /// and unconstructible, so the seam carries each page as plain
+    /// values with the token generic — tests script pages with a
+    /// `String` token; production threads `CKServerChangeToken` through.
+    nonisolated struct DiffPage<Token: Sendable>: Sendable {
+        let modifiedZoneIDs: [CKRecordZone.ID]
+        let deletedZoneIDs: [CKRecordZone.ID]
+        let changeToken: Token
+        let moreComing: Bool
+    }
+
+    /// The pagination fold (L1, ISSUE-236): drives `fetchPage` page by
+    /// page — the seed token first, then each page's change token while
+    /// `moreComing` — folding every page's zones into the pending
+    /// queues, all in local values. The returned tuple is the ONLY
+    /// thing the caller commits: any page failure throws past this
+    /// function with no return value, so a partially-applied diff is
+    /// structurally inexpressible — the change token cannot advance
+    /// past pages whose diff was dropped. Success matches the old
+    /// single-shot merge exactly: pages fold in order (existing… →
+    /// page-1-new… → page-2-new…) with duplicates de-duped by
+    /// `mergedQueue`, the raw per-round lists concatenate (the log
+    /// counts via `Set`; the deleted-zone token cleanup tolerates
+    /// repeats), and the returned token is the LAST page's.
+    nonisolated static func foldDiffPages<Token: Sendable>(
+        since seedToken: Token?,
+        pendingModified: [CKRecordZone.ID],
+        pendingDeleted: [CKRecordZone.ID],
+        fetchPage: (Token?) async throws -> DiffPage<Token>
+    ) async throws -> (
+        changeToken: Token,
+        modifiedZoneIDs: [CKRecordZone.ID],
+        deletedZoneIDs: [CKRecordZone.ID],
+        pendingModified: [CKRecordZone.ID],
+        pendingDeleted: [CKRecordZone.ID]
+    ) {
+        var rawModified: [CKRecordZone.ID] = []
+        var rawDeleted: [CKRecordZone.ID] = []
+        var mergedModified = pendingModified
+        var mergedDeleted = pendingDeleted
+
+        func consume(_ page: DiffPage<Token>) {
+            rawModified += page.modifiedZoneIDs
+            rawDeleted += page.deletedZoneIDs
+            mergedModified = mergedQueue(mergedModified, page.modifiedZoneIDs)
+            mergedDeleted = mergedQueue(mergedDeleted, page.deletedZoneIDs)
+        }
+
+        var page = try await fetchPage(seedToken)
+        consume(page)
+        while page.moreComing {
+            page = try await fetchPage(page.changeToken)
+            consume(page)
+        }
+
+        return (
+            changeToken: page.changeToken,
+            modifiedZoneIDs: rawModified,
+            deletedZoneIDs: rawDeleted,
+            pendingModified: mergedModified,
+            pendingDeleted: mergedDeleted
+        )
+    }
+
+#if os(macOS)
+    // MARK: - Runtime half (macOS only; assembled by the engine)
 
     private weak var engine: CloudSyncEngine?
     /// The loop task `start()` spawned; nil when not running.
@@ -262,8 +328,10 @@ final class DatabaseChangeProbe {
             try await diffIntoPending(database)
         } catch {
             Self.logLine("probe: failed: \(error.localizedDescription)")
-            // The probe's server token was NOT advanced — the next
-            // tick re-pulls the same diff.
+            // The probe's server token was NOT advanced — including on a
+            // multi-page diff (the fold commits only after every page
+            // succeeded) — so the next tick re-pulls the same diff from
+            // the old token.
             return
         }
         for _ in 0..<3 {
@@ -310,29 +378,42 @@ final class DatabaseChangeProbe {
     /// the fetch trigger that never consults the engine's latch.
     /// Changed zones (including brand-new ones) queue for content
     /// fetches; deleted zones queue for the cascade. The token
-    /// advances as soon as the diff is consumed (CloudKit won't
-    /// re-deliver it); fetch failures re-queue their zones instead.
+    /// advances only after the WHOLE diff — every page — is consumed
+    /// successfully (CloudKit won't re-deliver it); any page failure
+    /// throws before the commit block, so the token stays on the seed
+    /// and the next tick re-pulls the same diff from the old token
+    /// (ISSUE-236: a mid-pagination failure loses no diff). Content
+    /// fetch failures (later, per zone) re-queue their zones instead.
     private func diffIntoPending(_ database: CKDatabase) async throws {
         guard let token = serverChangeToken else { return }
-        var modifications: [CKDatabase.DatabaseChange.Modification] = []
-        var deletions: [CKDatabase.DatabaseChange.Deletion] = []
-        var moreComing = true
-        while moreComing {
-            let output = try await database.databaseChanges(since: token)
-            modifications += output.modifications
-            deletions += output.deletions
-            serverChangeToken = output.changeToken
-            moreComing = output.moreComing
+        let result = try await Self.foldDiffPages(
+            since: token,
+            pendingModified: pendingModified,
+            pendingDeleted: pendingDeleted,
+            fetchPage: { since in
+                let output = try await database.databaseChanges(since: since)
+                return DiffPage(
+                    modifiedZoneIDs: output.modifications.map(\.zoneID),
+                    deletedZoneIDs: output.deletions.map(\.zoneID),
+                    changeToken: output.changeToken,
+                    moreComing: output.moreComing
+                )
+            }
+        )
+        // The commit block — reached only after the fold returned, so a
+        // mid-pagination failure above cannot leave any state partially
+        // applied: token, queues, and the deleted-zone token cleanup
+        // land together or not at all.
+        serverChangeToken = result.changeToken
+        pendingModified = result.pendingModified
+        pendingDeleted = result.pendingDeleted
+        for zoneID in result.deletedZoneIDs {
+            zoneTokens.removeValue(forKey: zoneID)
         }
-        for deletion in deletions {
-            zoneTokens.removeValue(forKey: deletion.zoneID)
-        }
-        let modifiedIDs = modifications.map(\.zoneID)
-        let deletedIDs = deletions.map(\.zoneID)
-        if !modifiedIDs.isEmpty || !deletedIDs.isEmpty {
-            pendingModified = Self.mergedQueue(pendingModified, modifiedIDs)
-            pendingDeleted = Self.mergedQueue(pendingDeleted, deletedIDs)
-            Self.logLine("probe: database changes detected (\(Set(modifiedIDs).count) zones)")
+        if !result.modifiedZoneIDs.isEmpty || !result.deletedZoneIDs.isEmpty {
+            Self.logLine(
+                "probe: database changes detected (\(Set(result.modifiedZoneIDs).count) zones)"
+            )
         }
     }
 
