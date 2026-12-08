@@ -42,3 +42,4 @@
 | LocalIdentity 测试缝 | reset 套件注入不影响 `userId` 读取；第二设备形态用「外部主账本 + 本进程身份」构造 | [LocalIdentity测试缝.md](LocalIdentity测试缝.md) |
 | CKSyncEngine 拉取门闩 | 定时 fetchChanges 当兜底必静默空转（推送/激活才置位真拉）；兜底用自有 token 差分；冷启动引擎激活需早于唯一一次激活通知 | [CKSyncEngine拉取门闩.md](CKSyncEngine拉取门闩.md) |
 | 测试夹具依赖顺序 | 本地库夹具按外键依赖序落行：先被引用主记录、后引用行（FK 约束含 in-memory 队列） | [测试夹具依赖顺序.md](测试夹具依赖顺序.md) |
+| 测试全量归属口径 | macOS 测试目标不可编译时全量归 iOS 模拟器 destination（macOS 只跑 build）+ 既有债干净 main 对照定性 | [测试全量归属口径.md](测试全量归属口径.md) |
