@@ -810,13 +810,18 @@ final class LocalWriteTests: XCTestCase {
     /// blocks the main actor for the test's duration: the engine's queued
     /// ticks wait, and ONLY the test's own explicit drains consume the
     /// outbox.
+    ///
+    /// `close()` reports whether the main actor was actually acquired:
+    /// there is NO silent ungated fallback — an ungated window is exactly
+    /// the interference this gate exists to prevent, so a test whose gate
+    /// misses the actor must fail loudly instead of racing its assertions.
     private nonisolated final class MainActorGate: @unchecked Sendable {
         private let release = DispatchSemaphore(value: 0)
         private let lock = NSLock()
         private var held = false
         private var holder: Task<Void, Never>?
 
-        func close() async {
+        func close() async -> Bool {
             holder = Task { @MainActor in
                 self.lock.lock()
                 self.held = true
@@ -827,14 +832,15 @@ final class LocalWriteTests: XCTestCase {
                 self.lock.unlock()
             }
             let start = Date()
-            while Date().timeIntervalSince(start) < 5 {
+            while Date().timeIntervalSince(start) < 30 {
                 lock.lock()
                 let isHeld = held
                 lock.unlock()
-                if isHeld { return }
+                if isHeld { return true }
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
-            open() // never got the main actor — run ungated rather than hang
+            open() // never got the main actor — release the blocked holder; the caller fails loudly
+            return false
         }
 
         func open() {
@@ -848,14 +854,18 @@ final class LocalWriteTests: XCTestCase {
 
     /// The write path's child saves ride a detached async task (the
     /// re-select in `enqueueEntryRecords`) — poll-drain until the batch
-    /// settles, accumulating across drains.
+    /// settles, accumulating across drains. `seed` pre-loads that
+    /// accumulation with changes an earlier drain already consumed (any
+    /// drain empties the shared outbox the moment it runs, so changes
+    /// seen by an earlier drain would otherwise be invisible here).
     @discardableResult
     private nonisolated func drainOutboxUntilSettled(
         expecting done: @escaping (_ deletions: [CloudSyncPendingChange], _ changes: [CloudSyncPendingChange]) -> Bool,
-        timeout: TimeInterval = 2
+        timeout: TimeInterval = 2,
+        seed changes: [CloudSyncPendingChange] = []
     ) async -> (deletions: [CloudSyncPendingChange], changes: [CloudSyncPendingChange]) {
         var deletions: [CloudSyncPendingChange] = []
-        var changes: [CloudSyncPendingChange] = []
+        var changes = changes
         let start = Date()
         while Date().timeIntervalSince(start) < timeout {
             let drained = CloudSyncOutbox.shared.drain()
@@ -875,7 +885,8 @@ final class LocalWriteTests: XCTestCase {
     /// queues nothing and registers no sweep authority.
     nonisolated func testUpdateQueuesReplacedChildDeletionsAndFailingEditQueuesNothing() async throws {
         let gate = MainActorGate()
-        await gate.close()
+        let gated = await gate.close()
+        XCTAssertTrue(gated, "main actor gate 未拿到——引擎 tick 会与 outbox 断言竞争")
         defer { gate.open() }
         let database = try makeDatabase()
         let ledgerId = try await makeLedger(database: database)
@@ -883,14 +894,34 @@ final class LocalWriteTests: XCTestCase {
         let accounts = try await accounts(ledgerId: ledgerId, database: database)
         let food = try XCTUnwrap(accounts.first { $0.code == "food" })
         let pocket = try XCTUnwrap(accounts.first { $0.code == "defaultAccount" })
-        _ = CloudSyncOutbox.shared.drain()
+        // Purge in-flight residue left by earlier tests (their detached
+        // re-selects can land late): two consecutive empty drains count
+        // as clean, 50ms apart, capped at 3 rounds — past the cap this
+        // proceeds anyway; the zone-filtered assertions below absorb
+        // whatever is left.
+        var consecutiveEmpty = 0
+        for _ in 0..<3 {
+            let drained = CloudSyncOutbox.shared.drain()
+            consecutiveEmpty = drained.zoneDeletions.isEmpty
+                && drained.recordDeletions.isEmpty
+                && drained.changes.isEmpty
+                ? consecutiveEmpty + 1 : 0
+            if consecutiveEmpty >= 2 { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
 
         var original = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 123)
         original.participantUserIds = ["me"]
         let created = try await write.createEntry(ledgerId: ledgerId, creatorId: "me", draft: original)
         // The create's own enqueues are not this test's subject — let
-        // them settle: entry + 2 lines + 1 participant.
-        _ = await drainOutboxUntilSettled { _, changes in changes.count >= 4 }
+        // them settle: entry + 2 lines + 1 participant. The result is
+        // not discarded: the create phase MUST settle, otherwise every
+        // assertion below races a half-delivered write.
+        let createdSettled = await drainOutboxUntilSettled { _, changes in changes.count >= 4 }
+        XCTAssertGreaterThanOrEqual(
+            createdSettled.changes.count, 4,
+            "the create phase must settle — entry + 2 lines + 1 participant observed"
+        )
 
         let oldLineIds = try await database.writer.read { db in
             try String.fetchAll(db, sql: "SELECT id FROM qianlai_journal_line WHERE entry_id = ?", arguments: [created.id])
@@ -907,18 +938,19 @@ final class LocalWriteTests: XCTestCase {
         _ = try await write.updateEntry(ledgerId: ledgerId, entryId: created.id, editorId: "me", draft: edited)
 
         // The replaced children's deletions queue synchronously, into the
-        // entry's zone, on the same channel deleteEntry uses.
+        // entry's zone, on the same channel deleteEntry uses. The exact
+        // set is asserted on THIS ledger's zone only: the singleton may
+        // carry residue from other tests' zones, and this ledger's
+        // assertion stays full-strength.
         let immediate = CloudSyncOutbox.shared.drain()
+        let ledgerDeletions = immediate.recordDeletions.filter {
+            $0.zoneName == CloudSyncOutbox.ledgerZone(ledgerId)
+        }
         XCTAssertEqual(
-            Set(immediate.recordDeletions.map(\.recordName)),
+            Set(ledgerDeletions.map(\.recordName)),
             Set(oldLineIds + oldParticipantIds),
             "every replaced child queues a cloud deletion — no orphans left behind"
         )
-        XCTAssertTrue(
-            immediate.recordDeletions.allSatisfy { $0.zoneName == CloudSyncOutbox.ledgerZone(ledgerId) },
-            "deletions ride the entry's ledger zone"
-        )
-        // The new children's saves ride the async re-select task.
         let newLineIds = try await database.writer.read { db in
             try String.fetchAll(db, sql: "SELECT id FROM qianlai_journal_line WHERE entry_id = ?", arguments: [created.id])
         }
@@ -926,9 +958,17 @@ final class LocalWriteTests: XCTestCase {
             try String.fetchAll(db, sql: "SELECT id FROM qianlai_journal_entry_participant WHERE entry_id = ?", arguments: [created.id])
         }
         XCTAssertTrue(Set(newLineIds).isDisjoint(with: oldLineIds), "replacement mints fresh child ids")
-        let settled = await drainOutboxUntilSettled { deletions, changes in
-            deletions.isEmpty && Set(changes.map(\.recordName)).isSuperset(of: Set(newLineIds + newParticipantIds))
-        }
+        // The new children's saves ride the async re-select task — which
+        // races the immediate drain above and may already have been
+        // consumed by it (any drain empties the singleton the moment it
+        // runs). Seed the settle loop with what that drain saw, then
+        // poll for whatever lands later.
+        let settled = await drainOutboxUntilSettled(
+            expecting: { deletions, changes in
+                deletions.isEmpty && Set(changes.map(\.recordName)).isSuperset(of: Set(newLineIds + newParticipantIds))
+            },
+            seed: immediate.changes
+        )
         XCTAssertTrue(Set(settled.changes.map(\.recordName)).isSuperset(of: Set(newLineIds + newParticipantIds)))
         // Local truth: one set of children, the amount unique at 122.
         let assembled = try await write.entry(id: created.id, ledgerId: ledgerId)
@@ -951,7 +991,10 @@ final class LocalWriteTests: XCTestCase {
             XCTAssertTrue(error.message.contains("balanced"))
         }
         let afterFailure = CloudSyncOutbox.shared.drain()
-        XCTAssertTrue(afterFailure.recordDeletions.isEmpty, "a failing edit queues nothing")
+        XCTAssertTrue(
+            afterFailure.recordDeletions.filter { $0.zoneName == CloudSyncOutbox.ledgerZone(ledgerId) }.isEmpty,
+            "a failing edit queues nothing in this ledger's zone"
+        )
         let pendingAfter = try await database.writer.read { db in
             try SweepAuthority.pendingEntryIds(db)
         }
@@ -964,7 +1007,8 @@ final class LocalWriteTests: XCTestCase {
     /// nil` keeps the stored receipts and queues no attachment deletions.
     nonisolated func testPrunedReceiptQueuesAttachmentDeletion() async throws {
         let gate = MainActorGate()
-        await gate.close()
+        let gated = await gate.close()
+        XCTAssertTrue(gated, "main actor gate 未拿到——引擎 tick 会与 outbox 断言竞争")
         defer { gate.open() }
         let database = try makeDatabase()
         let ledgerId = try await makeLedger(database: database)
@@ -1212,7 +1256,8 @@ final class LocalWriteTests: XCTestCase {
     /// send at all.
     nonisolated func testSeededMemberRowRidesTheOutboxOnce() async throws {
         let gate = MainActorGate()
-        await gate.close()
+        let gated = await gate.close()
+        XCTAssertTrue(gated, "main actor gate 未拿到——引擎 tick 会与 outbox 断言竞争")
         defer { gate.open() }
         let database = try makeDatabase()
         let ledgerId = try await makeLedger(database: database, ownerId: "device-a")
