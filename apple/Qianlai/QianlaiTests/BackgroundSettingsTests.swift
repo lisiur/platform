@@ -4,7 +4,9 @@
 //
 
 import ImageIO
+#if canImport(UIKit)
 import UIKit
+#endif
 import XCTest
 @testable import Qianlai
 
@@ -214,13 +216,44 @@ final class BackgroundSettingsTests: XCTestCase {
         }
     }
 
-    /// A tiny JPEG rendered via UIGraphicsImageRenderer at the given size.
+    /// A tiny solid-red JPEG at the given size, rendered through the
+    /// platform graphics stack: UIGraphicsImageRenderer on iOS, a
+    /// CGContext bitmap + ImageIO JPEG encode on macOS.
     private static func smallJPEG(width: CGFloat = 8, height: CGFloat = 8) -> Data? {
+        #if canImport(UIKit)
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: width, height: height))
         let image = renderer.image { context in
             UIColor.systemRed.setFill()
             context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         }
         return image.jpegData(compressionQuality: 0.9)
+        #else
+        guard let context = CGContext(
+            data: nil,
+            width: Int(width),
+            height: Int(height),
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let cgImage = context.makeImage() else { return nil }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            data,
+            "public.jpeg" as CFString,
+            1,
+            nil
+        ) else { return nil }
+        CGImageDestinationAddImage(
+            destination,
+            cgImage,
+            [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary
+        )
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return data as Data
+        #endif
     }
 }
