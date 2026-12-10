@@ -158,8 +158,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// re-enters to just tick()).
     private func activateSyncEngineAtLaunch() {
         // The tab-shell demo harness must stay engine-free (the same
-        // gate the .task path uses).
+        // gate the .task path uses). The test host too (ISSUE-235): a
+        // live engine drains the shared outbox from the main actor,
+        // racing the suites' outbox assertions — the skip is logged so
+        // a full-suite run shows the gate fired.
         guard !ProcessInfo.processInfo.isTabShellDemo else { return }
+        guard !ProcessInfo.processInfo.isRunningTests else {
+            CloudSyncEngine.logLine("activate: skipped (test host)")
+            return
+        }
         // Install the widget reload hook BEFORE activation — the
         // engine's fetched events call it the moment the startup fetch
         // lands content.

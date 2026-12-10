@@ -226,8 +226,19 @@ struct QianlaiApp: App {
                     // this call stays as the idempotent fallback —
                     // activate() re-enters to just tick().
                     if let database = LocalStoreGateway.shared.database {
-                        WidgetSyncReloadHook.reload = { WidgetSync.reloadTimelines() }
-                        CloudSyncEngine.shared.activate(database: database)
+                        // The test host must stay engine-free (ISSUE-235):
+                        // an activated engine drains the shared outbox from
+                        // the main actor, racing the suites' own outbox
+                        // assertions. With activation skipped, tick()'s
+                        // first-line guard turns every requestTick into a
+                        // no-op. Production never loads XCTest — the skip
+                        // branch is unreachable there.
+                        if ProcessInfo.processInfo.isRunningTests {
+                            CloudSyncEngine.logLine("activate: skipped (test host)")
+                        } else {
+                            WidgetSyncReloadHook.reload = { WidgetSync.reloadTimelines() }
+                            CloudSyncEngine.shared.activate(database: database)
+                        }
                     }
                     // Cold launch starts already active — no scene
                     // transition will fire — so a restored session arms
@@ -273,6 +284,17 @@ extension ProcessInfo {
     /// render branch and the session-restore skip key off this one flag.
     var isTabShellDemo: Bool {
         hasLaunchFlag("--ui-demo-tab-shell")
+    }
+
+    /// True in the XCTest test host (ISSUE-235): the suites gate the sync
+    /// engine's activation on this — a live engine drains the shared
+    /// outbox from the main actor, racing the suites' outbox assertions.
+    /// Class-existence check on purpose: `XCTestConfigurationFilePath`
+    /// is deprecated (Xcode 16+) and its key name drifts across Xcode
+    /// releases, while a test-host process always loads the XCTest
+    /// framework. Production never loads XCTest, so this stays false.
+    var isRunningTests: Bool {
+        NSClassFromString("XCTestCase") != nil
     }
 }
 

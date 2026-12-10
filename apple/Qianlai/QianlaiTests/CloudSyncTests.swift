@@ -152,8 +152,12 @@ final class CloudSyncTests: XCTestCase {
 
     func testOutboxDrainsDeletionsBeforeSendsAndDedupes() {
         let outbox = CloudSyncOutbox.shared
-        // Order the drain asserts rely on: start from a clean slate — the
-        // engine may have drained earlier tests' items, drain once first.
+        // Order the drain asserts rely on: start from a clean slate —
+        // earlier tests' detached enqueues can still be in flight, so
+        // drain once first. (The engine no longer drains here at all:
+        // its activation is gated off in the test host, ISSUE-235 —
+        // but cross-test residue from the write paths' own detached
+        // tasks remains, hence the pre-drain.)
         _ = outbox.drain()
         outbox.enqueue(zoneName: "z1", recordType: "journalEntry", recordName: "e1")
         outbox.enqueue(zoneName: "z1", recordType: "journalEntry", recordName: "e1") // duplicate

@@ -804,51 +804,24 @@ final class LocalWriteTests: XCTestCase {
     // MARK: - Edit-sync orphan fix (ISSUE-167): the update path's
     // replaced children leave the cloud too
 
-    /// The test host runs the real app, so a live CKSyncEngine drains the
-    /// shared outbox from the main actor the moment `requestTick` hops —
-    /// racing any assertion that follows an awaited write. This gate
-    /// blocks the main actor for the test's duration: the engine's queued
-    /// ticks wait, and ONLY the test's own explicit drains consume the
-    /// outbox.
-    ///
-    /// `close()` reports whether the main actor was actually acquired:
-    /// there is NO silent ungated fallback — an ungated window is exactly
-    /// the interference this gate exists to prevent, so a test whose gate
-    /// misses the actor must fail loudly instead of racing its assertions.
-    private nonisolated final class MainActorGate: @unchecked Sendable {
-        private let release = DispatchSemaphore(value: 0)
-        private let lock = NSLock()
-        private var held = false
-        private var holder: Task<Void, Never>?
-
-        func close() async -> Bool {
-            holder = Task { @MainActor in
-                self.lock.lock()
-                self.held = true
-                self.lock.unlock()
-                self.release.wait()
-                self.lock.lock()
-                self.held = false
-                self.lock.unlock()
-            }
-            let start = Date()
-            while Date().timeIntervalSince(start) < 30 {
-                lock.lock()
-                let isHeld = held
-                lock.unlock()
-                if isHeld { return true }
-                try? await Task.sleep(nanoseconds: 5_000_000)
-            }
-            open() // never got the main actor — release the blocked holder; the caller fails loudly
-            return false
-        }
-
-        func open() {
-            release.signal()
-        }
-
-        deinit {
-            release.signal()
+    /// ISSUE-235's engine-isolation tripwire: the test host must NOT have
+    /// activated the sync engine. The activation gating (QianlaiApp's
+    /// `.task` / the macOS cold-start path both key off
+    /// `isRunningTests`) keeps `syncEngine` nil, so `tick()`'s
+    /// first-line guard turns the engine into a no-op and the suites'
+    /// explicit drains are the ONLY consumers of the shared outbox.
+    /// Replaces the old MainActorGate (ISSUE-176): the gate could only
+    /// block main-actor competitors and its 30s actor-wait was itself a
+    /// new failure surface under a congested main actor. If this
+    /// assertion rings, someone removed the activation gating and the
+    /// engine races every outbox assertion again — fix the gate, not
+    /// the assertion. Zero runtime cost.
+    private nonisolated func assertEngineInactive() async {
+        await MainActor.run {
+            XCTAssertFalse(
+                CloudSyncEngine.shared.engineActive,
+                "测试宿主引擎必须未激活——激活门控失效会让引擎 tick 与 outbox 断言竞争"
+            )
         }
     }
 
@@ -884,10 +857,10 @@ final class LocalWriteTests: XCTestCase {
     /// deletions plus the new children's saves; a validation-failing edit
     /// queues nothing and registers no sweep authority.
     nonisolated func testUpdateQueuesReplacedChildDeletionsAndFailingEditQueuesNothing() async throws {
-        let gate = MainActorGate()
-        let gated = await gate.close()
-        XCTAssertTrue(gated, "main actor gate 未拿到——引擎 tick 会与 outbox 断言竞争")
-        defer { gate.open() }
+        // Engine-isolation tripwire (ISSUE-235): fails loudly if the
+        // activation gating broke — the engine would drain the outbox
+        // under this test's assertions again.
+        await assertEngineInactive()
         let database = try makeDatabase()
         let ledgerId = try await makeLedger(database: database)
         let write = LocalJournalWriteRepository(database: database)
@@ -1006,10 +979,10 @@ final class LocalWriteTests: XCTestCase {
     /// removed ids back), the CALLER queues the deletions. `attachmentIds:
     /// nil` keeps the stored receipts and queues no attachment deletions.
     nonisolated func testPrunedReceiptQueuesAttachmentDeletion() async throws {
-        let gate = MainActorGate()
-        let gated = await gate.close()
-        XCTAssertTrue(gated, "main actor gate 未拿到——引擎 tick 会与 outbox 断言竞争")
-        defer { gate.open() }
+        // Engine-isolation tripwire (ISSUE-235): fails loudly if the
+        // activation gating broke — the engine would drain the outbox
+        // under this test's assertions again.
+        await assertEngineInactive()
         let database = try makeDatabase()
         let ledgerId = try await makeLedger(database: database)
         let write = LocalJournalWriteRepository(database: database)
@@ -1255,10 +1228,10 @@ final class LocalWriteTests: XCTestCase {
     /// a second write — membership already present — queues no member
     /// send at all.
     nonisolated func testSeededMemberRowRidesTheOutboxOnce() async throws {
-        let gate = MainActorGate()
-        let gated = await gate.close()
-        XCTAssertTrue(gated, "main actor gate 未拿到——引擎 tick 会与 outbox 断言竞争")
-        defer { gate.open() }
+        // Engine-isolation tripwire (ISSUE-235): fails loudly if the
+        // activation gating broke — the engine would drain the outbox
+        // under this test's assertions again.
+        await assertEngineInactive()
         let database = try makeDatabase()
         let ledgerId = try await makeLedger(database: database, ownerId: "device-a")
         let write = LocalJournalWriteRepository(database: database)

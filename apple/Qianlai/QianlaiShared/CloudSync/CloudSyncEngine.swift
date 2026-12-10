@@ -171,6 +171,15 @@ final class CloudSyncEngine: NSObject {
         syncEngine?.database
     }
 
+    /// Whether the engine is up (nil before activation) — read-only view
+    /// over the activation state, no new state (R1). The test suites'
+    /// isolation tripwire consumes it (@testable, ISSUE-235): the test
+    /// host must never activate, or the engine's main-actor tick drains
+    /// the shared outbox under the suites' outbox assertions.
+    var engineActive: Bool {
+        syncEngine != nil
+    }
+
     /// The probe tick's gate inputs (`DatabaseChangeProbe.shouldProbeNow`
     /// consumes them): engine + local database up, the live flags for
     /// the manual pass, the ghost sweep, and the iCloud availability.
