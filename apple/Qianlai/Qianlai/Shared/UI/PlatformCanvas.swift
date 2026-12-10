@@ -36,6 +36,8 @@ enum PlatformCanvas {
     /// Pure-CoreGraphics drawing into an opaque bitmap of `size` points
     /// at `scale` pixels per point — UIGraphicsImageRenderer's
     /// cross-platform twin (the draw closure sees the CG context only).
+    /// Closure coordinates are points with a top-left origin (y down);
+    /// bitmap-creation failures return an empty placeholder image.
     nonisolated static func render(
         size: CGSize,
         scale: CGFloat? = nil,
@@ -53,25 +55,29 @@ enum PlatformCanvas {
         #elseif canImport(AppKit)
         let pixelsWide = max(Int(size.width * effectiveScale), 1)
         let pixelsHigh = max(Int(size.height * effectiveScale), 1)
-        let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: pixelsWide,
-            pixelsHigh: pixelsHigh,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: !opaque,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        )!
-        rep.size = size
-        let context = NSGraphicsContext(bitmapImageRep: rep)!
+        let alphaInfo: CGImageAlphaInfo = opaque ? .noneSkipLast : .premultipliedLast
+        guard
+            let context = CGContext(
+                data: nil,
+                width: pixelsWide,
+                height: pixelsHigh,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: alphaInfo.rawValue
+            )
+        else { return PlatformImage() }
+        let nsContext = NSGraphicsContext(cgContext: context, flipped: true)
+        // Closure coordinates are points with a top-left origin (y down),
+        // matching UIGraphicsImageRenderer's contract on iOS.
+        context.translateBy(x: 0, y: CGFloat(pixelsHigh))
+        context.scaleBy(x: effectiveScale, y: -effectiveScale)
         NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = context
-        draw(context.cgContext)
+        NSGraphicsContext.current = nsContext
+        draw(context)
         NSGraphicsContext.restoreGraphicsState()
-        return NSImage(cgImage: rep.cgImage!, size: size)
+        guard let cgImage = context.makeImage() else { return PlatformImage() }
+        return NSImage(cgImage: cgImage, size: size)
         #endif
     }
 }
