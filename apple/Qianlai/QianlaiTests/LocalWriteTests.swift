@@ -937,12 +937,28 @@ final class LocalWriteTests: XCTestCase {
         // runs). Seed the settle loop with what that drain saw, then
         // poll for whatever lands later.
         let settled = await drainOutboxUntilSettled(
-            expecting: { deletions, changes in
-                deletions.isEmpty && Set(changes.map(\.recordName)).isSuperset(of: Set(newLineIds + newParticipantIds))
+            expecting: { _, changes in
+                Set(changes.map(\.recordName)).isSuperset(of: Set(newLineIds + newParticipantIds))
             },
             seed: immediate.changes
         )
-        XCTAssertTrue(Set(settled.changes.map(\.recordName)).isSuperset(of: Set(newLineIds + newParticipantIds)))
+        XCTAssertTrue(
+            Set(settled.changes.map(\.recordName)).isSuperset(of: Set(newLineIds + newParticipantIds)),
+            "missing saves after settle: \(Set(newLineIds + newParticipantIds).subtracting(Set(settled.changes.map(\.recordName))).sorted())"
+        )
+        // The replaced children's deletions were consumed by the
+        // immediate drain above — the settle window must observe no NEW
+        // deletion for THIS ledger's zone. The check lives on the
+        // accumulated result, zone-scoped, not in the settle's done:
+        // other tests' zones can still shed residue into the shared
+        // singleton, and a cross-zone deletion used to strand the done
+        // (deletions only ever accumulate) into burning the full 2s
+        // budget instead of surfacing a meaningful failure.
+        let lateZoneDeletions = settled.deletions.filter { $0.zoneName == CloudSyncOutbox.ledgerZone(ledgerId) }
+        XCTAssertTrue(
+            lateZoneDeletions.isEmpty,
+            "no deletions may queue for this ledger's zone during settle — saw: \(lateZoneDeletions.map(\.recordName).sorted())"
+        )
         // Local truth: one set of children, the amount unique at 122.
         let assembled = try await write.entry(id: created.id, ledgerId: ledgerId)
         XCTAssertEqual(assembled.lines.count, 2)
