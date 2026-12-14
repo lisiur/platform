@@ -55,12 +55,24 @@ struct LedgerExportView: View {
     @State private var kind: ExportKind = .backup
     @State private var includePhotos = true
 
-    /// What the current file on screen was built from. The download task is
-    /// keyed on it, so picking the other format or flipping the receipts
-    /// toggle re-exports — the sheet otherwise keeps showing the file the
-    /// first option produced while the user thinks they changed it.
+    /// Owns the share/save presentation at the page level — outside the
+    /// List, so a lazy teardown of the actions section can't reset the
+    /// presented sheet's item back to nil (ISSUE-386 复验日志定位).
+    @State private var exportPresentation: ExportPresentation?
+
+    /// What the cached export file was built from. The reuse cache is
+    /// keyed on it: picking the other format or flipping the receipts
+    /// toggle re-exports on the next tap instead of re-presenting a file
+    /// that no longer matches the options on screen.
     private var optionSignature: String {
         "\(kind.rawValue)-\(includePhotos)"
+    }
+
+    private var failureMessage: String? {
+        if case .failed(let message) = transfer.exportPhase {
+            return message
+        }
+        return nil
     }
 
     var body: some View {
@@ -108,23 +120,29 @@ struct LedgerExportView: View {
                     }
                 }
 
-                Section {
-                    switch transfer.exportPhase {
-                    case .exporting:
-                        HStack {
-                            ProgressView()
-                            Text(L10n.string("transfer.exporting", defaultValue: "Preparing your file…"))
-                                .foregroundStyle(.secondary)
+                ExportTapSection(
+                    isExporting: transfer.isExporting,
+                    failureMessage: failureMessage,
+                    signature: { optionSignature },
+                    export: {
+                        switch kind {
+                        case .backup:
+                            await transfer.exportLedger(ledger, includePhotos: includePhotos)
+                        case .workbook:
+                            await transfer.exportWorkbook(ledger)
                         }
-                    case .ready(let url):
-                        ShareExport(url: url, title: L10n.string("transfer.export.share", defaultValue: "Share or save"))
-                    case .failed(let message):
-                        Text(message)
-                            .foregroundStyle(.red)
-                    case .idle:
-                        EmptyView()
-                    }
-                }
+                    },
+                    saveContentType: {
+                        switch kind {
+                        case .backup:
+                            return .zip
+                        case .workbook:
+                            return UTType(filenameExtension: "xlsx") ?? .data
+                        }
+                    },
+                    footer: nil,
+                    onPresent: { exportPresentation = $0 }
+                )
             }
             .navigationTitle(L10n.string("transfer.export.title", defaultValue: "Export Ledger"))
             .inlineTitleCompat()
@@ -134,39 +152,7 @@ struct LedgerExportView: View {
                 }
             }
         }
-        .task(id: optionSignature) {
-            await runExport()
-        }
-    }
-
-    private func runExport() async {
-        switch kind {
-        case .backup:
-            await transfer.exportLedger(ledger, includePhotos: includePhotos)
-        case .workbook:
-            await transfer.exportWorkbook(ledger)
-        }
-    }
-}
-
-/// The share affordance for the finished file. A `ShareLink` is the
-/// whole of it on macOS; iOS goes through the activity sheet.
-private struct ShareExport: View {
-    let url: URL
-    let title: String
-
-    var body: some View {
-        #if canImport(UIKit)
-        ShareSheet(items: [url])
-            .frame(height: 44)
-            .overlay(alignment: .leading) {
-                Text(title)
-            }
-        #else
-        ShareLink(item: url) {
-            Label(title, systemImage: "square.and.arrow.up")
-        }
-        #endif
+        .modifier(ExportPresentations(presentation: $exportPresentation))
     }
 }
 

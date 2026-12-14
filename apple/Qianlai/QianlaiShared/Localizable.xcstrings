@@ -11617,19 +11617,36 @@
         }
       }
     },
-    "transfer.export.share" : {
+    "transfer.export.saveAction" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Share or save"
+            "value" : "Save to Files"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "分享或存储"
+            "value" : "存储"
+          }
+        }
+      }
+    },
+    "transfer.export.shareAction" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "分享"
           }
         }
       }

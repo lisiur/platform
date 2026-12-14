@@ -26,8 +26,20 @@ struct LocalLedgerExportView: View {
 
     @State private var includePhotos = true
 
+    /// Owns the share/save presentation at the page level — outside the
+    /// List, so a lazy teardown of the actions section can't reset the
+    /// presented sheet's item back to nil (ISSUE-386 复验日志定位).
+    @State private var exportPresentation: ExportPresentation?
+
     private var optionSignature: String {
         "backup-\(includePhotos)"
+    }
+
+    private var failureMessage: String? {
+        if case .failed(let message) = localTransfer.exportPhase {
+            return message
+        }
+        return nil
     }
 
     var body: some View {
@@ -47,30 +59,20 @@ struct LocalLedgerExportView: View {
                     )
                 }
 
-                Section {
-                    switch localTransfer.exportPhase {
-                    case .exporting:
-                        HStack {
-                            ProgressView()
-                            Text(L10n.string("transfer.exporting", defaultValue: "Preparing your file…"))
-                                .foregroundStyle(.secondary)
-                        }
-                    case .ready(let url):
-                        ShareExport(url: url, title: L10n.string("transfer.export.share", defaultValue: "Share or save"))
-                    case .failed(let message):
-                        Text(message)
-                            .foregroundStyle(.red)
-                    case .idle:
-                        EmptyView()
-                    }
-                } footer: {
-                    Text(
-                        L10n.string(
-                            "localTransfer.export.hint",
-                            defaultValue: "备份包含本账本全部数据（科目、流水、项目、预算与照片）。同一备份文件可用于「导入为本地账本」完整还原。"
-                        )
-                    )
-                }
+                ExportTapSection(
+                    isExporting: localTransfer.isExporting,
+                    failureMessage: failureMessage,
+                    signature: { optionSignature },
+                    export: {
+                        await localTransfer.exportBackup(ledger, includePhotos: includePhotos)
+                    },
+                    saveContentType: { .zip },
+                    footer: L10n.string(
+                        "localTransfer.export.hint",
+                        defaultValue: "备份包含本账本全部数据（科目、流水、项目、预算与照片）。同一备份文件可用于「导入为本地账本」完整还原。"
+                    ),
+                    onPresent: { exportPresentation = $0 }
+                )
             }
             .navigationTitle(L10n.string("transfer.export.title", defaultValue: "Export Ledger"))
             .inlineTitleCompat()
@@ -80,30 +82,7 @@ struct LocalLedgerExportView: View {
                 }
             }
         }
-        .task(id: optionSignature) {
-            await localTransfer.exportBackup(ledger, includePhotos: includePhotos)
-        }
-    }
-}
-
-/// The share affordance — same shape as the cloud export's (ShareLink on
-/// macOS, the activity sheet on iOS).
-private struct ShareExport: View {
-    let url: URL
-    let title: String
-
-    var body: some View {
-        #if canImport(UIKit)
-        ShareSheet(items: [url])
-            .frame(height: 44)
-            .overlay(alignment: .leading) {
-                Text(title)
-            }
-        #else
-        ShareLink(item: url) {
-            Label(title, systemImage: "square.and.arrow.up")
-        }
-        #endif
+        .modifier(ExportPresentations(presentation: $exportPresentation))
     }
 }
 

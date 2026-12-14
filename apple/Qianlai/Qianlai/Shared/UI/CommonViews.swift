@@ -489,6 +489,11 @@ struct ToastOverlay: View {
     }
 }
 
+/// The system share panel, wrapped for `.sheet(item:)` presentation.
+/// The panel presents itself modally, so embed the wrapper in a sheet —
+/// sizing or overlaying it inside a List row is what clipped the panel
+/// into an unusable 44pt sliver. The ledger export pages share their
+/// finished file through this; the project share card does the same.
 #if canImport(UIKit)
 struct ShareSheet: UIViewControllerRepresentable {
     let items: [Any]
