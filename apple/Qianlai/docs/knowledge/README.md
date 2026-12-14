@@ -44,3 +44,5 @@
 | 测试夹具依赖顺序 | 本地库夹具按外键依赖序落行：先被引用主记录、后引用行（FK 约束含 in-memory 队列） | [测试夹具依赖顺序.md](测试夹具依赖顺序.md) |
 | 测试全量归属口径 | macOS 测试目标不可编译时全量归 iOS 模拟器 destination（macOS 只跑 build）+ 既有债干净 main 对照定性 | [测试全量归属口径.md](测试全量归属口径.md) |
 | outbox 测试 drain 竞争 | 单例 outbox 断言竞争：根治=测试宿主不激活引擎（类存在性门控 + 未激活 tripwire）；断言侧缓解=播种 settle 累积面 + zone 收口断言 + gate 显式失败 | [outbox测试drain竞争.md](outbox测试drain竞争.md) |
+| SwiftUI 呈现状态挂载 | sheet 状态挂 List 区块被懒加载拆除即「弹出自收」（真机日志签名：区块 DISAPPEAR 与 item 写 nil 同拍）；修法=呈现状态提升页面级宿主 | [SwiftUI呈现状态挂载.md](SwiftUI呈现状态挂载.md) |
+| 真机竞态诊断构建取证 | 模拟器复现不了的呈现/时序竞态：行为不变+全链路插桩诊断构建，用户真机跑一次回日志，一轮定位替代反复盲改 | [真机竞态诊断构建取证.md](真机竞态诊断构建取证.md) |
