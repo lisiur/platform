@@ -60,6 +60,13 @@ struct LedgerExportView: View {
     /// presented sheet's item back to nil (ISSUE-386 复验日志定位).
     @State private var exportPresentation: ExportPresentation?
 
+    /// Hosts the actions' tap flow (the pending tap and the finished-
+    /// file cache) at the page level, outside the List, for the same
+    /// reason as `exportPresentation`: a lazy teardown of the actions
+    /// section must not drop an in-flight export's completion or the
+    /// cache (ISSUE-404).
+    @State private var exportTapFlow = ExportTapFlow()
+
     /// What the cached export file was built from. The reuse cache is
     /// keyed on it: picking the other format or flipping the receipts
     /// toggle re-exports on the next tap instead of re-presenting a file
@@ -141,7 +148,8 @@ struct LedgerExportView: View {
                         }
                     },
                     footer: nil,
-                    onPresent: { exportPresentation = $0 }
+                    onPresent: { exportPresentation = $0 },
+                    flow: $exportTapFlow
                 )
             }
             .navigationTitle(L10n.string("transfer.export.title", defaultValue: "Export Ledger"))

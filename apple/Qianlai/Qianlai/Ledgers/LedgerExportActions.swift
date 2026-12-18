@@ -15,16 +15,60 @@ import UniformTypeIdentifiers
 
 /// Which tap started the current export. The cache is keyed by options,
 /// not by action — both taps reuse the same finished file.
-private enum ExportAction {
+enum ExportAction {
     case share
     case save
 }
 
 /// A finished export remembered for re-presentation: the option
 /// signature it was built from, and the file it produced. Per visit.
-private struct ExportedFile: Equatable {
+struct ExportedFile: Equatable {
     let signature: String
     let url: URL
+}
+
+/// The tap flow around the two export actions — the tap whose export is
+/// in flight, and the finished file remembered for re-presentation — as
+/// a plain value the page owns. It must live OUTSIDE the List: a
+/// List-embedded section is lazily torn down and rebuilt, and that
+/// reset dropped an in-flight export's completion along with the cache
+/// (ISSUE-404), the same mechanism that pulled the presented sheet's
+/// item back to nil (ISSUE-386, presentation state moved out first).
+struct ExportTapFlow {
+    private(set) var cached: ExportedFile?
+    private(set) var pendingAction: ExportAction?
+
+    /// Marks `action` as the tap whose export is in flight. A completion
+    /// from an earlier tap no longer matches and is dropped by `finish`.
+    mutating func begin(_ action: ExportAction) {
+        pendingAction = action
+    }
+
+    /// Judges an export completion with the guards the tap flow always
+    /// applied, in order: the pending action must still match (a newer
+    /// `begin` owns the flow) → pending is cleared → a failed export
+    /// (nil result) is dropped → a file built from options that changed
+    /// mid-export is dropped. On success the file enters the cache and
+    /// the presentation request comes back; any failed guard returns nil
+    /// and the completion is discarded.
+    mutating func finish(
+        action: ExportAction, capturedSignature: String,
+        currentSignature: String, result: URL?
+    ) -> (action: ExportAction, url: URL)? {
+        guard pendingAction == action else { return nil }
+        pendingAction = nil
+        guard let url = result else { return nil }
+        guard currentSignature == capturedSignature else { return nil }
+        cached = ExportedFile(signature: capturedSignature, url: url)
+        return (action: action, url: url)
+    }
+
+    /// The cached file for an unchanged option signature — tapping again
+    /// re-presents it instantly instead of running a second export.
+    func cachedExport(for signature: String) -> URL? {
+        guard let cached, cached.signature == signature else { return nil }
+        return cached.url
+    }
 }
 
 /// A file to share, wrapped for `.sheet(item:)`.
@@ -85,12 +129,14 @@ enum ExportPresentation: Identifiable {
 }
 
 /// The export page's two action rows plus the flow around them: the
-/// in-progress row, a failure row, and the tap flow. The presentation
-/// itself is NOT owned here — a List-embedded section is lazily torn
-/// down and rebuilt, and that reset pulled the presented sheet's item
-/// back to nil on device, closing the panel right after it appeared
-/// (ISSUE-386 复验日志定位). Finished exports are handed up to the
-/// page, which presents from state that lives outside the List.
+/// in-progress row and a failure row. Neither the presentation nor the
+/// tap flow state is owned here — a List-embedded section is lazily
+/// torn down and rebuilt, and that reset pulled the presented sheet's
+/// item back to nil on device, closing the panel right after it
+/// appeared (ISSUE-386 复验日志定位), and it dropped an in-flight
+/// export's completion along with the cache (ISSUE-404). Both live on
+/// the page, outside the List: the section drives the tap flow through
+/// `flow` and hands finished exports up via `onPresent`.
 struct ExportTapSection: View {
     let isExporting: Bool
     let failureMessage: String?
@@ -113,8 +159,10 @@ struct ExportTapSection: View {
     /// presentation.
     let onPresent: (ExportPresentation) -> Void
 
-    @State private var cached: ExportedFile?
-    @State private var pendingAction: ExportAction?
+    /// The tap flow — the pending tap and the finished-file cache —
+    /// hosted by the page outside the List, so a lazy teardown of this
+    /// section can't drop either one (ISSUE-404).
+    @Binding var flow: ExportTapFlow
 
     var body: some View {
         Section {
@@ -161,19 +209,20 @@ struct ExportTapSection: View {
     /// shared or saved.
     private func tap(_ action: ExportAction) {
         let captured = signature()
-        if let cached, cached.signature == captured {
-            present(action, url: cached.url)
+        if let url = flow.cachedExport(for: captured) {
+            present(action, url: url)
             return
         }
-        pendingAction = action
+        flow.begin(action)
         Task {
             let url = await export()
-            guard pendingAction == action else { return }
-            pendingAction = nil
-            guard let url else { return }
-            guard signature() == captured else { return }
-            cached = ExportedFile(signature: captured, url: url)
-            present(action, url: url)
+            guard let request = flow.finish(
+                action: action,
+                capturedSignature: captured,
+                currentSignature: signature(),
+                result: url
+            ) else { return }
+            present(request.action, url: request.url)
         }
     }
 

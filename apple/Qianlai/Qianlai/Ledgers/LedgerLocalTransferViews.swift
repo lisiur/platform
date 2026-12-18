@@ -31,6 +31,13 @@ struct LocalLedgerExportView: View {
     /// presented sheet's item back to nil (ISSUE-386 复验日志定位).
     @State private var exportPresentation: ExportPresentation?
 
+    /// Hosts the actions' tap flow (the pending tap and the finished-
+    /// file cache) at the page level, outside the List, for the same
+    /// reason as `exportPresentation`: a lazy teardown of the actions
+    /// section must not drop an in-flight export's completion or the
+    /// cache (ISSUE-404).
+    @State private var exportTapFlow = ExportTapFlow()
+
     private var optionSignature: String {
         "backup-\(includePhotos)"
     }
@@ -71,7 +78,8 @@ struct LocalLedgerExportView: View {
                         "localTransfer.export.hint",
                         defaultValue: "备份包含本账本全部数据（科目、流水、项目、预算与照片）。同一备份文件可用于「导入为本地账本」完整还原。"
                     ),
-                    onPresent: { exportPresentation = $0 }
+                    onPresent: { exportPresentation = $0 },
+                    flow: $exportTapFlow
                 )
             }
             .navigationTitle(L10n.string("transfer.export.title", defaultValue: "Export Ledger"))
