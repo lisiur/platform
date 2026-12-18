@@ -91,6 +91,7 @@ struct LocalLedgerExportView: View {
 /// The「导入为本地账本」sheet: a picked backup archive is decoded locally
 /// — the summary on screen IS the preview (nothing server-side exists
 /// for a local ledger) — and the confirm tap creates the new ledger.
+/// The same sheet shape serves ISSUE-477's「导入到当前账本」merge form.
 struct LedgerLocalImportView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(LocalTransferStore.self) private var localTransfer
@@ -98,12 +99,37 @@ struct LedgerLocalImportView: View {
     @Environment(AuthManager.self) private var authManager
     @Environment(ToastCenter.self) private var toast
 
+    /// The sheet's landing: `.new` is T3.3's「导入为本地账本」(the file
+    /// becomes its own ledger); `.merge` is ISSUE-477's「导入到当前账本」
+    /// (the file merges into this local ledger). The two share the
+    /// pick → preview → confirm shape; the phases they read are separate
+    /// store state, so one flow's reset can't clobber the other's.
+    enum Mode {
+        case new
+        case merge(QianlaiLedger)
+    }
+
+    let mode: Mode
+
+    init(mode: Mode = .new) {
+        self.mode = mode
+    }
+
     @State private var isPickingFile = false
     @State private var isCommitting = false
 
     private static let importableTypes: [UTType] = [.zip, .json]
 
     var body: some View {
+        switch mode {
+        case .new:
+            newImportBody
+        case .merge(let ledger):
+            mergeBody(ledger)
+        }
+    }
+
+    private var newImportBody: some View {
         NavigationStack {
             List {
                 destinationSection
@@ -173,6 +199,97 @@ struct LedgerLocalImportView: View {
             case .success(let urls):
                 if let url = urls.first {
                     Task { await localTransfer.previewImportAsLocal(fileURL: url) }
+                }
+            case .failure:
+                break
+            }
+        }
+        .task {
+            // The sheet opens on the picker, like the cloud import's.
+            isPickingFile = true
+        }
+    }
+
+    /// The merge form (AC1–AC3): the target's name pinned at the top, the
+    /// picked file's summary IS the preview (nothing server-side exists
+    /// for a local ledger), and the result page reports the two skip
+    /// buckets separately — the duplicates the fingerprint round caught,
+    /// then the incomplete rows.
+    private func mergeBody(_ ledger: QianlaiLedger) -> some View {
+        NavigationStack {
+            List {
+                Section {
+                    LabeledContent(
+                        L10n.string("transfer.import.intoLedger", defaultValue: "Import into This Ledger"),
+                        value: ledger.name
+                    )
+                }
+
+                switch localTransfer.mergePhase {
+                case .idle:
+                    Section {
+                        Button {
+                            isPickingFile = true
+                        } label: {
+                            Label(
+                                L10n.string("transfer.import.chooseFile", defaultValue: "Choose File"),
+                                systemImage: "doc.badge.plus"
+                            )
+                        }
+                    } footer: {
+                        Text(
+                            L10n.string(
+                                "localTransfer.merge.supportedFiles",
+                                defaultValue: "本应用的备份包（.zip）或 data.json。内容按云端导入同款语义合并进当前账本，已有的流水会自动跳过。"
+                            )
+                        )
+                    }
+                case .committing:
+                    Section {
+                        HStack {
+                            ProgressView()
+                            Text(L10n.string("transfer.import.committing", defaultValue: "Importing…"))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                case .failed(let message):
+                    Section {
+                        Text(message)
+                            .foregroundStyle(.red)
+                    }
+                    Section {
+                        Button {
+                            isPickingFile = true
+                        } label: {
+                            Text(L10n.string("transfer.import.retry", defaultValue: "Try Again"))
+                        }
+                    }
+                case .ready(let summary):
+                    mergeSummarySections(summary)
+                case .done(let outcome):
+                    mergeOutcomeSections(outcome)
+                }
+            }
+            .navigationTitle(L10n.string("localTransfer.merge.title", defaultValue: "导入到当前账本"))
+            .inlineTitleCompat()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L10n.string("common.close", defaultValue: "Close")) {
+                        localTransfer.resetMerge()
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .fileImporter(
+            isPresented: $isPickingFile,
+            allowedContentTypes: Self.importableTypes,
+            allowsMultipleSelection: false
+        ) { outcome in
+            switch outcome {
+            case .success(let urls):
+                if let url = urls.first {
+                    Task { await localTransfer.previewMergeAsLocal(fileURL: url, ledger: ledger) }
                 }
             case .failure:
                 break
@@ -279,6 +396,125 @@ struct LedgerLocalImportView: View {
         await ledgerStore.load()
         ledgerStore.setActive(outcome.ledgerId)
         toast.show(L10n.string("localTransfer.import.success", defaultValue: "已导入为本地账本"))
+    }
+
+    // MARK: Merge into an existing local ledger (ISSUE-477)
+
+    /// The merge preview — the review's split (可导入/总数), the
+    /// duplicates the fingerprint round caught, then the file's content
+    /// counts; blocking problems disable the confirm (nothing lands).
+    @ViewBuilder
+    private func mergeSummarySections(_ summary: LocalTransferStore.ImportMergeSummary) -> some View {
+        Section {
+            LabeledContent(
+                L10n.string("transfer.import.entries", defaultValue: "Entries"),
+                value: "\(summary.importableEntries)/\(summary.entriesTotal)"
+            )
+            if summary.duplicates > 0 {
+                LabeledContent(
+                    L10n.string("localTransfer.merge.duplicates", defaultValue: "跳过（重复）"),
+                    value: "\(summary.duplicates)"
+                )
+            }
+            LabeledContent(
+                L10n.string("transfer.import.accounts", defaultValue: "Accounts"),
+                value: "\(summary.accounts)"
+            )
+            if summary.projects > 0 {
+                LabeledContent(
+                    L10n.string("transfer.import.projects", defaultValue: "Projects"),
+                    value: "\(summary.projects)"
+                )
+            }
+            if summary.photos > 0 {
+                LabeledContent(
+                    L10n.string("transfer.import.photos", defaultValue: "Receipts"),
+                    value: "\(summary.photos)"
+                )
+            }
+        }
+        if !summary.issues.isEmpty {
+            Section(L10n.string("transfer.import.issues", defaultValue: "Problems")) {
+                ForEach(Array(summary.issues.enumerated()), id: \.offset) { _, issue in
+                    Text(issue)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        if !summary.blocking.isEmpty {
+            Section {
+                ForEach(summary.blocking, id: \.self) { problem in
+                    Text(problem)
+                        .foregroundStyle(.red)
+                }
+            }
+        }
+        Section {
+            Button {
+                Task { await commitMerge() }
+            } label: {
+                HStack {
+                    if isCommitting {
+                        ProgressView()
+                    }
+                    Text(L10n.string("transfer.import.confirm", defaultValue: "Import"))
+                }
+            }
+            .disabled(isCommitting || !summary.blocking.isEmpty)
+        } footer: {
+            Text(
+                L10n.string(
+                    "localTransfer.merge.confirmHint",
+                    defaultValue: "内容将合并进「%@」：流水以新编号追加，文件里已有的内容会跳过；单次提交，失败不留半合并状态。",
+                    summary.targetLedgerName
+                )
+            )
+        }
+    }
+
+    /// The merge result — the two skip buckets report separately
+    /// (跳过 N 条重复 / 跳过 M 条坏行).
+    @ViewBuilder
+    private func mergeOutcomeSections(_ outcome: LocalTransferStore.ImportMergeOutcome) -> some View {
+        Section(L10n.string("localTransfer.merge.done", defaultValue: "已导入")) {
+            LabeledContent(L10n.string("transfer.import.entries", defaultValue: "Entries"), value: "\(outcome.createdEntries)")
+            LabeledContent(L10n.string("transfer.import.accounts", defaultValue: "Accounts"), value: "\(outcome.createdAccounts)")
+            LabeledContent(L10n.string("transfer.import.photos", defaultValue: "Receipts"), value: "\(outcome.createdPhotos)")
+            if outcome.duplicateEntries > 0 {
+                LabeledContent(
+                    L10n.string("localTransfer.merge.duplicates", defaultValue: "跳过（重复）"),
+                    value: "\(outcome.duplicateEntries)"
+                )
+            }
+            if outcome.skippedEntries > 0 {
+                LabeledContent(
+                    L10n.string("localTransfer.import.skipped", defaultValue: "跳过（数据不完整）"),
+                    value: "\(outcome.skippedEntries)"
+                )
+            }
+        }
+        if !outcome.issues.isEmpty {
+            Section(L10n.string("transfer.import.issues", defaultValue: "Problems")) {
+                ForEach(Array(outcome.issues.enumerated()), id: \.offset) { _, issue in
+                    Text(issue)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func commitMerge() async {
+        isCommitting = true
+        defer { isCommitting = false }
+        guard await localTransfer.commitMergeAsLocal(
+            importerEmail: authManager.currentUser?.email,
+            importerName: authManager.currentUser?.name
+        ) != nil else { return }
+        // The target's stores reload off the change broadcast the commit
+        // posts; the ledger list itself is unchanged by a merge.
+        toast.show(L10n.string("localTransfer.merge.success", defaultValue: "已导入到当前账本"))
     }
 }
 

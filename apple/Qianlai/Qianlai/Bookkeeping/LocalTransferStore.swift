@@ -244,6 +244,144 @@ final class LocalTransferStore {
         }
     }
 
+    // MARK: - Merge into an existing local ledger (ISSUE-477)
+
+    /// What a merge into an existing local ledger will do — the preview.
+    /// Content counts follow the new-import summary's semantics; the
+    /// entries line carries the review's split (可导入/总数) and the
+    /// duplicates the fingerprint round catches (拍板①).
+    struct ImportMergeSummary: Equatable {
+        var targetLedgerName: String
+        var currency: String
+        var entriesTotal: Int
+        var importableEntries: Int
+        var duplicates: Int
+        var accounts: Int
+        var projects: Int
+        var people: Int
+        var photos: Int
+        var blocking: [String]
+        var issues: [String]
+    }
+
+    /// What the merge did — the outcome reports the review's two skip
+    /// buckets separately (跳过 N 条重复 / 跳过 M 条坏行).
+    struct ImportMergeOutcome: Equatable {
+        var ledgerId: String
+        var createdAccounts: Int
+        var createdProjects: Int
+        var createdPeople: Int
+        var createdEntries: Int
+        var createdPhotos: Int
+        var duplicateEntries: Int
+        var skippedEntries: Int
+        var issues: [String]
+    }
+
+    enum MergePhase: Equatable {
+        case idle
+        case ready(summary: ImportMergeSummary)
+        case committing
+        case failed(String)
+        case done(ImportMergeOutcome)
+    }
+
+    private(set) var mergePhase: MergePhase = .idle
+    /// The decoded source + its target held between preview and commit —
+    /// the commit runs on exactly the bytes the preview described.
+    private var pendingMerge: (source: LocalTransferImport.Source, ledgerId: String)?
+
+    func resetMerge() {
+        pendingMerge = nil
+        mergePhase = .idle
+    }
+
+    /// Decodes a picked file and derives the merge preview against the
+    /// target ledger — read-only, nothing is written.
+    func previewMergeAsLocal(fileURL: URL, ledger: QianlaiLedger) async {
+        mergePhase = .idle
+        pendingMerge = nil
+        guard let repository = importRepository else {
+            mergePhase = .failed("本地存储不可用")
+            return
+        }
+        do {
+            // A picked file is security-scoped; reading it outside the
+            // callback that opened the picker fails.
+            let accessed = fileURL.startAccessingSecurityScopedResource()
+            defer { if accessed { fileURL.stopAccessingSecurityScopedResource() } }
+            let data = try Data(contentsOf: fileURL)
+            let source = try LocalTransferImport.readSource(data: data, fileName: fileURL.lastPathComponent)
+            let plan = try await repository.planMerge(
+                source: source,
+                ledgerId: ledger.id,
+                ownerId: LocalIdentity.userId
+            )
+            pendingMerge = (source, ledger.id)
+            mergePhase = .ready(summary: ImportMergeSummary(
+                targetLedgerName: ledger.name,
+                currency: ledger.currency,
+                entriesTotal: plan.entriesTotal,
+                importableEntries: plan.importable,
+                duplicates: plan.duplicates,
+                accounts: plan.accountsInFile,
+                projects: plan.projectsInFile,
+                people: plan.peopleInFile,
+                photos: plan.photosInFile,
+                blocking: plan.blocking,
+                issues: plan.issues
+            ))
+        } catch {
+            Self.logger.error("Local merge preview failed: \(String(describing: error), privacy: .public)")
+            mergePhase = .failed(error.localizedDescription)
+        }
+    }
+
+    /// Merges the previewed source into its target ledger. The target's
+    /// own row is untouched; its content rides the sync engine's enqueue
+    /// and the change broadcast reloads any store already showing it
+    /// (merge lands in a ledger the user may be looking at).
+    func commitMergeAsLocal(importerEmail: String?, importerName: String?) async -> ImportMergeOutcome? {
+        guard let pending = pendingMerge else {
+            mergePhase = .failed("请重新选择文件预览")
+            return nil
+        }
+        guard let repository = importRepository else {
+            mergePhase = .failed("本地存储不可用")
+            return nil
+        }
+        mergePhase = .committing
+        do {
+            let resolution = try await repository.mergeIntoLocalLedger(
+                source: pending.source,
+                ledgerId: pending.ledgerId,
+                ownerId: LocalIdentity.userId,
+                importerEmail: importerEmail,
+                importerName: importerName
+            )
+            pendingMerge = nil
+            await CloudSyncEngine.shared.enqueueLedgerZone(ledgerId: pending.ledgerId)
+            LocalDataChangeCenter.post(ledgerId: pending.ledgerId)
+            let outcome = ImportMergeOutcome(
+                ledgerId: pending.ledgerId,
+                createdAccounts: resolution.createdAccounts,
+                createdProjects: resolution.createdProjects,
+                createdPeople: resolution.createdPeople,
+                createdEntries: resolution.createdEntries,
+                createdPhotos: resolution.createdPhotos,
+                duplicateEntries: resolution.duplicates,
+                skippedEntries: resolution.skippedEntries,
+                issues: resolution.issues
+            )
+            mergePhase = .done(outcome)
+            return outcome
+        } catch {
+            Self.logger.error("Local merge commit failed: \(String(describing: error), privacy: .public)")
+            mergePhase = .failed(error.localizedDescription)
+            return nil
+        }
+    }
+
     // MARK: - Upgrade to cloud (T3.2)
 
     enum UpgradePhase: Equatable {

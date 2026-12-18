@@ -365,6 +365,607 @@ final class LocalTransferImportTests: XCTestCase {
         XCTAssertEqual(secondDocument.budgets.map(budgetKey), firstDocument.budgets.map(budgetKey))
         XCTAssertEqual(secondDocument.projects.count, firstDocument.projects.count)
     }
+
+    // MARK: - Merge into an existing local ledger (ISSUE-477)
+
+    /// A merge source shaped like the shared fixture: two accounts that
+    /// hit the starter chart by code (reuse) plus one the target doesn't
+    /// have (create), one good entry carrying a photo, the same two bad
+    /// rows, a project, budgets and the quickEntry chips.
+    private func makeMergeSource() -> LocalTransferImport.Source {
+        let photoBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4])
+        let document = LedgerExportDocument(
+            formatVersion: 1,
+            exportedAt: "2026-03-01T03:20:00.000Z",
+            timezoneOffsetMinutes: 480,
+            ledger: TransferLedger(
+                key: "m-ledger", name: "别处的账本", description: nil,
+                currency: "CNY", status: "active", isDefault: false,
+                createdAt: "2026-01-01T00:00:00.000Z"
+            ),
+            budgetExcludedAccountKeys: ["m-hobby"],
+            accounts: [
+                TransferAccount(
+                    key: "m-asset", name: nil, code: "defaultAccount",
+                    type: "asset", parentKey: nil, sortOrder: 5, icon: "👛",
+                    status: "active", flags: ["builtin"], meta: nil, realAccountKey: nil
+                ),
+                TransferAccount(
+                    key: "m-food", name: "餐饮", code: "food",
+                    type: "expense", parentKey: nil, sortOrder: 200, icon: "🍜",
+                    status: "active", flags: [], meta: nil, realAccountKey: nil
+                ),
+                // No code, no name match on the starter chart — created.
+                TransferAccount(
+                    key: "m-hobby", name: "手办收藏", code: nil,
+                    type: "expense", parentKey: nil, sortOrder: 400, icon: "🧸",
+                    status: "active", flags: [], meta: nil, realAccountKey: nil
+                ),
+            ],
+            entries: [
+                TransferEntry(
+                    key: "m-e1", entryNo: 3,
+                    date: "2026-03-01T02:30:00.000Z",
+                    memo: "合并进来的一笔", merchant: "手办店", status: "posted",
+                    countsInLedger: true, excludedFromBudget: false,
+                    guestCreated: false, projectKey: "m-prj",
+                    paidByKey: "usr_owner",
+                    createdByKey: "usr_owner",
+                    createdAt: "2026-03-01T02:30:00.000Z",
+                    location: nil,
+                    participants: [
+                        TransferEntryParticipant(key: "usr_owner", name: "我", email: importerEmail)
+                    ],
+                    lines: [
+                        TransferEntryLine(accountKey: "m-hobby", debitCents: 6_800, creditCents: 0, memo: nil),
+                        TransferEntryLine(accountKey: "m-asset", debitCents: 0, creditCents: 6_800, memo: nil),
+                    ],
+                    attachments: [
+                        TransferEntryAttachment(
+                            file: "E000001-1.jpg", mimeType: "image/jpeg",
+                            size: photoBytes.count,
+                            hash: LocalAttachmentStore.sha256Hex(photoBytes)
+                        )
+                    ]
+                ),
+                // Unbalanced — skipped with an issue.
+                TransferEntry(
+                    key: "m-e2", entryNo: 4,
+                    date: "2026-03-02T02:30:00.000Z",
+                    memo: "坏账", merchant: nil, status: "posted",
+                    countsInLedger: true, excludedFromBudget: false,
+                    guestCreated: false, projectKey: nil,
+                    paidByKey: nil, createdByKey: nil,
+                    createdAt: "2026-03-02T02:30:00.000Z",
+                    location: nil, participants: [],
+                    lines: [
+                        TransferEntryLine(accountKey: "m-food", debitCents: 100, creditCents: 0, memo: nil),
+                        TransferEntryLine(accountKey: "m-asset", debitCents: 0, creditCents: 90, memo: nil),
+                    ],
+                    attachments: []
+                ),
+                // Unknown account key — skipped with an issue.
+                TransferEntry(
+                    key: "m-e3", entryNo: 5,
+                    date: "2026-03-03T02:30:00.000Z",
+                    memo: "幽灵账户", merchant: nil, status: "posted",
+                    countsInLedger: true, excludedFromBudget: false,
+                    guestCreated: false, projectKey: nil,
+                    paidByKey: nil, createdByKey: nil,
+                    createdAt: "2026-03-03T02:30:00.000Z",
+                    location: nil, participants: [],
+                    lines: [
+                        TransferEntryLine(accountKey: "m-ghost", debitCents: 500, creditCents: 0, memo: nil),
+                        TransferEntryLine(accountKey: "m-asset", debitCents: 0, creditCents: 500, memo: nil),
+                    ],
+                    attachments: []
+                ),
+            ],
+            projects: [
+                TransferProject(
+                    key: "m-prj", name: "旅行计划", description: nil,
+                    status: "active", startDate: nil, endDate: nil,
+                    memberKeys: ["usr_owner"]
+                )
+            ],
+            members: [
+                TransferMember(
+                    key: "usr_owner", name: "我", email: importerEmail,
+                    role: "owner", isVirtual: false, createdAt: "2026-01-01T00:00:00.000Z"
+                ),
+                TransferMember(
+                    key: "usr_alice", name: "Alice", email: "alice@example.com",
+                    role: "viewer", isVirtual: true, createdAt: "2026-01-01T00:00:00.000Z"
+                ),
+            ],
+            budgets: [
+                TransferBudget(kind: "year", year: 2026, month: nil, accountKey: nil, cents: 50_000_00),
+                TransferBudget(kind: "category", year: 2026, month: nil, accountKey: "m-food", cents: 12_000_00),
+            ],
+            realAccounts: [],
+            preferences: [
+                TransferPreference(
+                    scope: "ledger", scopeKey: "m-ledger", key: "quickEntry",
+                    value: .object(TransferJSONObject(pairs: [
+                        ("chipFields", .array([.string("amount"), .string("category")]))
+                    ]))
+                ),
+            ]
+        )
+        return LocalTransferImport.Source(
+            document: document,
+            photos: ["E000001-1.jpg": photoBytes],
+            kind: "archive"
+        )
+    }
+
+    /// The merge target: a seeded local ledger with one posted entry —
+    /// the counter sits at 1, so the merge must continue from it.
+    private func makeMergeTarget(database: LocalDatabase) async throws -> (ledgerId: String, assetId: String, foodId: String) {
+        let repository = LocalLedgerRepository(database: database)
+        let ledger = try await repository.create(
+            name: "目标账本", description: nil, currency: "CNY",
+            seedStarterAccounts: true, ownerId: ownerId
+        )
+        let accounts = try await LocalReportRepository(database: database).accounts(ledgerId: ledger.id)
+        let asset = try XCTUnwrap(accounts.first { $0.code == "defaultAccount" })
+        let food = try XCTUnwrap(accounts.first { $0.code == "food" })
+        let journal = LocalJournalWriteRepository(database: database)
+        _ = try await journal.createEntry(
+            ledgerId: ledger.id, creatorId: ownerId,
+            draft: .init(
+                date: Date(timeIntervalSince1970: 1_768_000_000),
+                memo: "既有的一笔", lines: [
+                    (accountId: food.id, debit: 12.0, credit: 0.0, memo: nil),
+                    (accountId: asset.id, debit: 0.0, credit: 12.0, memo: nil),
+                ],
+                participantUserIds: nil, paidByUserId: nil,
+                projectId: nil, countsInLedger: true,
+                excludedFromBudget: false, location: nil, merchant: nil
+            )
+        )
+        return (ledger.id, asset.id, food.id)
+    }
+
+    func testMergeResolvesAgainstTargetAndContinuesEntryNo() async throws {
+        let database = try makeDatabase()
+        let importer = LocalTransferImport(database: database)
+        let (ledgerId, assetId, foodId) = try await makeMergeTarget(database: database)
+
+        let resolution = try await importer.mergeIntoLocalLedger(
+            source: makeMergeSource(), ledgerId: ledgerId, ownerId: ownerId,
+            importerEmail: importerEmail, importerName: importerName
+        )
+
+        // Accounts: both coded hits reuse the starter rows, the hobby
+        // account is the only creation.
+        XCTAssertEqual(resolution.createdAccounts, 1)
+        XCTAssertEqual(resolution.createdEntries, 1, "the balanced entry lands; the bad rows skip")
+        XCTAssertEqual(resolution.skippedEntries, 2)
+        XCTAssertEqual(resolution.duplicates, 0, "nothing in the target matches yet")
+        XCTAssertEqual(resolution.createdPhotos, 1)
+        XCTAssertEqual(resolution.createdPeople, 1, "Alice has no roster row yet — a viewer row")
+
+        // entryNo continues the target's counter (the seed entry took 1).
+        let rows = try await database.writer.read { db in
+            try LocalJournalEntryRow
+                .filter(Column("ledger_id") == ledgerId)
+                .order(Column("entry_no"))
+                .fetchAll(db)
+        }
+        XCTAssertEqual(rows.count, 2)
+        let merged = try XCTUnwrap(rows.last)
+        XCTAssertEqual(merged.entryNo, 2)
+        XCTAssertEqual(merged.memo, "合并进来的一笔")
+        XCTAssertEqual(merged.merchant, "手办店")
+        XCTAssertEqual(merged.createdById, ownerId, "C8 stamps the install identity")
+        XCTAssertEqual(merged.paidById, ownerId, "the importer's own email resolves to the identity")
+        XCTAssertEqual(merged.projectId != nil, true, "the project resolves")
+        let ledgerRow = try await database.writer.read { db in
+            try LocalLedgerRow.fetchOne(db, key: ledgerId)
+        }
+        XCTAssertEqual(ledgerRow?.lastEntryNo, 2)
+
+        // Lines: the coded accounts ride their EXISTING ids (reuse), the
+        // created hobby account rides its new one.
+        let hobbyId = try await database.writer.read { db in
+            try LocalBookAccountRow
+                .filter(Column("ledger_id") == ledgerId && Column("name") == "手办收藏")
+                .fetchOne(db)?.id
+        }
+        let lineRows = try await database.writer.read { db in
+            try LocalJournalLineRow.filter(Column("entry_id") == merged.id).fetchAll(db)
+        }
+        XCTAssertEqual(
+            Set(lineRows.map(\.accountId)),
+            [try XCTUnwrap(hobbyId), assetId],
+            "code match reuses the seeded asset; only the hobby account is new"
+        )
+
+        // Budgets upsert (the target had none — rows land); the category
+        // budget maps through the REUSED food id.
+        let budgetRow = try await database.writer.read { db in
+            try LocalBudgetYearRow.filter(
+                Column("ledger_id") == ledgerId && Column("year") == 2026
+            ).fetchOne(db)
+        }
+        XCTAssertEqual(budgetRow?.cents, 50_000_00)
+        let categoryBudget = try await database.writer.read { db in
+            try LocalCategoryBudgetRow.filter(
+                Column("ledger_id") == ledgerId && Column("year") == 2026
+            ).fetchOne(db)
+        }
+        XCTAssertEqual(categoryBudget?.accountId, foodId)
+        XCTAssertEqual(categoryBudget?.cents, 12_000_00)
+        XCTAssertEqual(ledgerRow?.budgetExcludedAccountIdsList(), [try XCTUnwrap(hobbyId)])
+
+        // The quickEntry preference landed for the (owner, ledger) scope.
+        let preference = try await database.writer.read { db in
+            try LocalPreferenceRow.filter(
+                Column("scope_type") == "ledger" && Column("scope_id") == ledgerId
+            ).fetchOne(db)
+        }
+        XCTAssertEqual(preference?.data, "{\"quickEntry\":{\"chipFields\":[\"amount\",\"category\"]}}")
+
+        // The photo restored byte-for-byte.
+        let photo = try await database.writer.read { db in
+            try LocalAttachmentRow.filter(Column("entry_id") == merged.id).fetchOne(db)
+        }
+        let restored = try Data(
+            contentsOf: LocalAttachmentStore.directory()
+                .appendingPathComponent(try XCTUnwrap(photo).filePath)
+        )
+        XCTAssertEqual(restored, makeMergeSource().photos["E000001-1.jpg"])
+    }
+
+    /// 拍板①: the same file merged twice — the second pass skips the
+    /// entry it already carried, counting it as a duplicate, and writes
+    /// nothing (the fingerprint round mirrors the server merge).
+    func testMergeSkipsDuplicatesOnSecondPass() async throws {
+        let database = try makeDatabase()
+        let importer = LocalTransferImport(database: database)
+        let (ledgerId, _, _) = try await makeMergeTarget(database: database)
+        let source = makeMergeSource()
+
+        let first = try await importer.mergeIntoLocalLedger(
+            source: source, ledgerId: ledgerId, ownerId: ownerId,
+            importerEmail: importerEmail, importerName: importerName
+        )
+        XCTAssertEqual(first.createdEntries, 1)
+        XCTAssertEqual(first.duplicates, 0)
+
+        let second = try await importer.mergeIntoLocalLedger(
+            source: source, ledgerId: ledgerId, ownerId: ownerId,
+            importerEmail: importerEmail, importerName: importerName
+        )
+        XCTAssertEqual(second.duplicates, 1, "the already-present entry is caught by fingerprint")
+        XCTAssertEqual(second.createdEntries, 0)
+        XCTAssertEqual(second.skippedEntries, 2, "the bad rows still skip")
+        XCTAssertEqual(second.createdAccounts, 0, "the resolved accounts all reuse now")
+
+        let ledgerRow = try await database.writer.read { db in
+            try LocalLedgerRow.fetchOne(db, key: ledgerId)
+        }
+        XCTAssertEqual(ledgerRow?.lastEntryNo, 2, "the counter never moved on the duplicate pass")
+        let entryCount = try await database.writer.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM qianlai_journal_entry WHERE ledger_id = ?",
+                arguments: [ledgerId]
+            )
+        }
+        XCTAssertEqual(entryCount, 2)
+    }
+
+    /// People resolve against the target roster by email then name — a
+    /// returning member reuses their row (the UNIQUE ledger+user would
+    /// refuse a second), a stranger becomes a viewer with a name row.
+    func testMergeResolvesPeopleAgainstTargetRoster() async throws {
+        let database = try makeDatabase()
+        let (ledgerId, _, _) = try await makeMergeTarget(database: database)
+        // Alice is already in the target's roster (an earlier merge put
+        // her there).
+        try await database.writer.write { db in
+            try LocalLedgerMemberRow(
+                id: UUID().uuidString, ledgerId: ledgerId,
+                userId: "usr_alice", role: "viewer", createdAt: "2026-01-01T00:00:00.000Z"
+            ).insert(db)
+            try LocalMemberNameRow(userId: "usr_alice", name: "Alice", email: "alice@example.com")
+                .insert(db)
+        }
+
+        let importer = LocalTransferImport(database: database)
+        var source = makeMergeSource()
+        source.document.members.append(
+            TransferMember(
+                key: "usr_bob", name: "Bob", email: "bob@example.com",
+                role: "viewer", isVirtual: true, createdAt: "2026-01-01T00:00:00.000Z"
+            )
+        )
+        let resolution = try await importer.mergeIntoLocalLedger(
+            source: source, ledgerId: ledgerId, ownerId: ownerId,
+            importerEmail: importerEmail, importerName: importerName
+        )
+        XCTAssertEqual(resolution.createdPeople, 1, "only Bob is new — Alice matches the roster")
+
+        // The seed entry's self-seed row (谁写账谁在册) carries the test
+        // host's real identity, alongside the owner row the create flow
+        // made — the merge adds exactly Bob to that set.
+        let memberRows = try await database.writer.read { db in
+            try LocalLedgerMemberRow.filter(Column("ledger_id") == ledgerId).fetchAll(db)
+        }
+        XCTAssertEqual(
+            Set(memberRows.map(\.userId)),
+            [ownerId, LocalIdentity.userId, "usr_alice", "usr_bob"],
+            "no duplicate Alice row (UNIQUE ledger+user would refuse it anyway)"
+        )
+        let bobName = try await database.writer.read { db in
+            try LocalMemberNameRow.fetchOne(db, key: "usr_bob")
+        }
+        XCTAssertEqual(bobName?.name, "Bob")
+        XCTAssertEqual(bobName?.email, "bob@example.com")
+    }
+
+    /// The name side table is install-wide (UNIQUE user_id): a person an
+    /// earlier import into ANOTHER ledger already recorded must not crash
+    /// the merge (the user-reported SQLite error 19 on the commit path).
+    /// The viewer row lands on the target; the existing name row stays
+    /// (insert-if-absent — the first record wins).
+    func testMergeKeepsExistingMemberNameRowForKnownPerson() async throws {
+        let database = try makeDatabase()
+        let (ledgerId, _, _) = try await makeMergeTarget(database: database)
+        // Alice is known install-wide from an earlier import into a
+        // different ledger, under the name THAT document carried — not
+        // on the target roster, so the merge tries to create her.
+        try await database.writer.write { db in
+            try LocalMemberNameRow(
+                userId: "usr_alice", name: "Alice（旧）", email: "alice@old.example.com"
+            ).insert(db)
+        }
+
+        let importer = LocalTransferImport(database: database)
+        let resolution = try await importer.mergeIntoLocalLedger(
+            source: makeMergeSource(), ledgerId: ledgerId, ownerId: ownerId,
+            importerEmail: importerEmail, importerName: importerName
+        )
+        XCTAssertEqual(resolution.createdPeople, 1, "Alice is not on the target roster — a viewer row")
+
+        // The self-seed row (谁写账谁在册) rides alongside the owner row;
+        // the merge adds exactly Alice to that set.
+        let memberRows = try await database.writer.read { db in
+            try LocalLedgerMemberRow.filter(Column("ledger_id") == ledgerId).fetchAll(db)
+        }
+        XCTAssertEqual(
+            Set(memberRows.map(\.userId)),
+            [ownerId, LocalIdentity.userId, "usr_alice"]
+        )
+        let nameRow = try await database.writer.read { db in
+            try LocalMemberNameRow.fetchOne(db, key: "usr_alice")
+        }
+        XCTAssertEqual(nameRow?.name, "Alice（旧）", "the first record survives the second encounter")
+        XCTAssertEqual(nameRow?.email, "alice@old.example.com")
+    }
+
+    /// The same backup imported as a new ledger twice: the second pass
+    /// meets the name rows the first wrote (the same install-wide UNIQUE
+    /// user_id) — it must succeed, not crash the transaction.
+    func testImportAsNewTwiceKeepsExistingMemberNameRows() async throws {
+        let database = try makeDatabase()
+        let importer = LocalTransferImport(database: database)
+        let source = makeSource()
+
+        let (firstLedgerId, firstResolution) = try await importer.importAsLocalLedger(
+            source: source, nameOverride: "第一次", ownerId: ownerId,
+            importerEmail: importerEmail, importerName: importerName
+        )
+        XCTAssertEqual(firstResolution.createdPeople, 1, "Alice lands as a viewer")
+
+        let (secondLedgerId, secondResolution) = try await importer.importAsLocalLedger(
+            source: source, nameOverride: "第二次", ownerId: ownerId,
+            importerEmail: importerEmail, importerName: importerName
+        )
+        XCTAssertEqual(secondResolution.createdPeople, 1)
+        XCTAssertNotEqual(firstLedgerId, secondLedgerId)
+
+        let nameRows = try await database.writer.read { db in
+            try LocalMemberNameRow.fetchAll(db)
+        }
+        XCTAssertEqual(nameRows.map(\.userId), ["usr_alice"], "a single row survives both passes")
+        XCTAssertEqual(nameRows.first?.name, "Alice")
+        XCTAssertEqual(nameRows.first?.email, "alice@example.com")
+    }
+
+    /// AC7's transaction: a constraint failure mid-write rolls the whole
+    /// merge back — the target is exactly what it was, no half-merged
+    /// state. The injection: two document persons both resolving onto the
+    /// install identity (importer email + the round-trip key) sharing one
+    /// project, so the project member rows collide on the UNIQUE
+    /// (project_id, user_id) index.
+    func testMergeRollsBackOnConstraintFailure() async throws {
+        let database = try makeDatabase()
+        let (ledgerId, _, _) = try await makeMergeTarget(database: database)
+        let accountsBefore = try await database.writer.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM qianlai_book_account WHERE ledger_id = ?",
+                arguments: [ledgerId]
+            )
+        }
+
+        let importer = LocalTransferImport(database: database)
+        var source = makeMergeSource()
+        source.document.members.append(
+            TransferMember(
+                key: ownerId, name: "我", email: nil,
+                role: "owner", isVirtual: false, createdAt: "2026-01-01T00:00:00.000Z"
+            )
+        )
+        source.document.projects[0].memberKeys = ["usr_owner", ownerId]
+
+        // The state the failed merge must come back to: the seed entry's
+        // self-seed row (谁写账谁在册) rides alongside the owner row.
+        let membersBefore = try await database.writer.read { db in
+            try LocalLedgerMemberRow.filter(Column("ledger_id") == ledgerId).fetchAll(db)
+                .map(\.userId)
+        }
+
+        do {
+            _ = try await importer.mergeIntoLocalLedger(
+                source: source, ledgerId: ledgerId, ownerId: ownerId,
+                importerEmail: importerEmail, importerName: importerName
+            )
+            XCTFail("the colliding project member rows must fail the merge")
+        } catch {
+            // The failure itself is the subject; the assertions below
+            // prove the rollback.
+        }
+
+        // Zero change: the hobby account the file would have created is
+        // not there, no entries landed, the counter never moved, no
+        // members or projects were added.
+        let accountsAfter = try await database.writer.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM qianlai_book_account WHERE ledger_id = ?",
+                arguments: [ledgerId]
+            )
+        }
+        XCTAssertEqual(accountsAfter, accountsBefore)
+        let entryCount = try await database.writer.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM qianlai_journal_entry WHERE ledger_id = ?",
+                arguments: [ledgerId]
+            )
+        }
+        XCTAssertEqual(entryCount, 1)
+        let ledgerRow = try await database.writer.read { db in
+            try LocalLedgerRow.fetchOne(db, key: ledgerId)
+        }
+        XCTAssertEqual(ledgerRow?.lastEntryNo, 1)
+        let memberRows = try await database.writer.read { db in
+            try LocalLedgerMemberRow.filter(Column("ledger_id") == ledgerId).fetchAll(db)
+                .map(\.userId)
+        }
+        XCTAssertEqual(Set(memberRows), Set(membersBefore), "the roster is untouched")
+        let projectCount = try await database.writer.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM qianlai_project WHERE ledger_id = ?",
+                arguments: [ledgerId]
+            )
+        }
+        XCTAssertEqual(projectCount, 0)
+    }
+
+    /// The file-level guards the server merge enforces: a too-big file
+    /// and an account with neither name nor code refuse at preview and
+    /// the commit throws on them (the sheet disables the button; this is
+    /// the belt to those braces).
+    func testMergePlanMarksBlockingAndCommitRefuses() async throws {
+        let database = try makeDatabase()
+        let importer = LocalTransferImport(database: database)
+        let (ledgerId, _, _) = try await makeMergeTarget(database: database)
+
+        // An account with neither name nor code.
+        var source = makeMergeSource()
+        source.document.accounts.append(
+            TransferAccount(
+                key: "m-bad", name: nil, code: nil,
+                type: "expense", parentKey: nil, sortOrder: 999, icon: nil,
+                status: "active", flags: [], meta: nil, realAccountKey: nil
+            )
+        )
+        let plan = try await importer.planMerge(source: source, ledgerId: ledgerId, ownerId: ownerId)
+        XCTAssertEqual(
+            plan.blocking,
+            ["账户表中存在既没有名称也没有内置编码的账户，无法导入"]
+        )
+        do {
+            _ = try await importer.mergeIntoLocalLedger(
+                source: source, ledgerId: ledgerId, ownerId: ownerId,
+                importerEmail: importerEmail, importerName: importerName
+            )
+            XCTFail("the commit must refuse a blocked file")
+        } catch {
+            XCTAssertTrue(
+                error.localizedDescription.contains("文件无法导入"),
+                "the refusal names the blocking rule: \(error.localizedDescription)"
+            )
+        }
+
+        // More entries than the server merge's cap (the guard is
+        // strictly greater-than — 20,000 itself passes).
+        var big = makeMergeSource()
+        let template = big.document.entries[0]
+        var bulk: [TransferEntry] = []
+        for index in 0...LocalTransferImport.maxMergeEntries {
+            bulk.append(TransferEntry(
+                key: "bulk-\(index)", entryNo: index,
+                date: template.date, memo: "bulk", merchant: nil,
+                status: "posted", countsInLedger: true,
+                excludedFromBudget: false, guestCreated: false,
+                projectKey: nil, paidByKey: nil, createdByKey: nil,
+                createdAt: template.createdAt, location: nil,
+                participants: [], lines: template.lines, attachments: []
+            ))
+        }
+        big.document.entries = bulk
+        let bigPlan = try await importer.planMerge(source: big, ledgerId: ledgerId, ownerId: ownerId)
+        XCTAssertEqual(
+            bigPlan.blocking,
+            ["流水条数 \(LocalTransferImport.maxMergeEntries + 1) 超过 \(LocalTransferImport.maxMergeEntries) 上限"]
+        )
+    }
+
+    /// The resolveTargetLedger guard: a missing or archived target
+    /// refuses both the preview and the commit.
+    func testMergeRefusesMissingOrArchivedTarget() async throws {
+        let database = try makeDatabase()
+        let repository = LocalLedgerRepository(database: database)
+        let ledger = try await repository.create(
+            name: "归档账本", description: nil, currency: "CNY",
+            seedStarterAccounts: false, ownerId: ownerId
+        )
+        try await database.writer.write { db in
+            var row = try LocalLedgerRow.fetchOne(db, key: ledger.id)
+            row?.status = "archived"
+            try row?.update(db)
+        }
+
+        let importer = LocalTransferImport(database: database)
+        do {
+            _ = try await importer.planMerge(
+                source: makeMergeSource(), ledgerId: ledger.id, ownerId: ownerId
+            )
+            XCTFail("an archived target must refuse the preview")
+        } catch {
+            XCTAssertTrue(
+                error.localizedDescription.contains("目标账本"),
+                "the refusal names the target rule: \(error.localizedDescription)"
+            )
+        }
+        do {
+            _ = try await importer.mergeIntoLocalLedger(
+                source: makeMergeSource(), ledgerId: ledger.id, ownerId: ownerId,
+                importerEmail: importerEmail, importerName: importerName
+            )
+            XCTFail("an archived target must refuse the commit")
+        } catch {
+            XCTAssertTrue(
+                error.localizedDescription.contains("目标账本"),
+                "the refusal names the target rule: \(error.localizedDescription)"
+            )
+        }
+        do {
+            _ = try await importer.planMerge(
+                source: makeMergeSource(), ledgerId: "no-such-ledger", ownerId: ownerId
+            )
+            XCTFail("a missing target must refuse the preview")
+        } catch {
+            // Covered by the same guard.
+        }
+    }
 }
 
 /// Seeds a ledger with a full content set through the WRITE paths (the

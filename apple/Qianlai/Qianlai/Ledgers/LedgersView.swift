@@ -44,17 +44,21 @@ struct LedgersView: View {
     /// Where an import sheet lands. Distinct from the store's own
     /// `LedgerImportTarget` so the sheet binding stays `Identifiable`
     /// without teaching the store about SwiftUI. `.newLocal` is T3.3's
-    /// landing extension — the cloud new/merge pair is untouched (AC6.2).
+    /// landing extension; `.mergeLocal` is ISSUE-477's — a local ledger
+    /// row's merge runs locally, the cloud new/merge pair is untouched
+    /// (AC6.2).
     private enum ImportTarget: Identifiable {
         case new
         case newLocal
         case merge(QianlaiLedger)
+        case mergeLocal(QianlaiLedger)
 
         var id: String {
             switch self {
             case .new: return "new"
             case .newLocal: return "newLocal"
             case .merge(let ledger): return "merge-\(ledger.id)"
+            case .mergeLocal(let ledger): return "mergeLocal-\(ledger.id)"
             }
         }
 
@@ -63,6 +67,7 @@ struct LedgersView: View {
             case .new: return .new(name: nil)
             case .newLocal: return nil
             case .merge(let ledger): return .merge(ledgerId: ledger.id)
+            case .mergeLocal: return nil
             }
         }
     }
@@ -209,8 +214,9 @@ struct LedgersView: View {
                 // ledger — so it lives on the toolbar rather than on any
                 // one row. The landing menu is T3.3's extension: restore
                 // as a new CLOUD ledger (the original behavior), or
-                // import as a new LOCAL ledger. Merge stays row-level and
-                // cloud-only.
+                // import as a new LOCAL ledger. Merge stays row-level,
+                // routed by the row's storage (ISSUE-477: local rows
+                // merge locally, cloud rows keep the server merge).
                 Menu {
                     Button {
                         transferStore.resetImport()
@@ -274,10 +280,15 @@ struct LedgersView: View {
             LocalLedgerUpgradeView(ledger: ledger)
         }
         .sheet(item: $importTarget) { target in
-            if let transferTarget = target.transferTarget {
-                LedgerImportView(target: transferTarget)
-            } else {
+            switch target {
+            case .newLocal:
                 LedgerLocalImportView()
+            case .mergeLocal(let ledger):
+                LedgerLocalImportView(mode: .merge(ledger))
+            case .new, .merge:
+                if let transferTarget = target.transferTarget {
+                    LedgerImportView(target: transferTarget)
+                }
             }
         }
         .alert(
@@ -598,13 +609,19 @@ struct LedgersView: View {
     }
 
     /// Merging an import writes entries into this ledger, so it needs what
-    /// posting does — an active ledger the user edits. Server merge can
-    /// only land on a CLOUD ledger (a local one doesn't exist server-side),
-    /// so the action hides on local rows (C7's canUseServerTransfer).
+    /// posting does — an active ledger the user edits (`canImportInto`).
+    /// The write routes by storage: a cloud ledger's merge is the server's
+    /// (a local one doesn't exist server-side); a local ledger's merge
+    /// runs locally against its GRDB rows (ISSUE-477).
     private func importIntoAction(_ ledger: QianlaiLedger) -> some View {
         Button {
-            transferStore.resetImport()
-            importTarget = .merge(ledger)
+            if ledger.isLocal {
+                localTransfer.resetMerge()
+                importTarget = .mergeLocal(ledger)
+            } else {
+                transferStore.resetImport()
+                importTarget = .merge(ledger)
+            }
         } label: {
             Label(
                 L10n.string("transfer.import.intoLedger", defaultValue: "Import into This Ledger"),
@@ -640,7 +657,12 @@ struct LedgersView: View {
         if ledger.isLocal {
             upgradeAction(ledger)
         }
-        if !ledger.isLocal, LedgerPolicy.canImportInto(role: ledger.myRole, ledgerActive: ledger.isActive) {
+        // The merge write routes by storage (ISSUE-477): cloud rows go to
+        // the server's merge, local rows to the local merge — the same
+        // floors either way, so an editor never sees an action that would
+        // come back 403 and a guest never sees one that would leak the
+        // whole ledger.
+        if LedgerPolicy.canImportInto(role: ledger.myRole, ledgerActive: ledger.isActive) {
             importIntoAction(ledger)
         }
         if LedgerPolicy.isOwner(ledger.myRole) {
