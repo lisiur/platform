@@ -266,7 +266,7 @@ nonisolated enum AppDates {
     }
 }
 
-/// Builds percent-encoded query strings for `APIClient` paths, which accept
+/// Builds percent-encoded query strings for URL paths, which accept
 /// `path?key=value&…` and forward the raw query to URLComponents.
 nonisolated enum ApiQuery {
     static func encode(_ value: String) -> String {

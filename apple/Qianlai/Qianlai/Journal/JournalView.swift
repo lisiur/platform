@@ -106,7 +106,7 @@ struct JournalView: View {
             windowModel.applyDefaultWindowOnce(in: store)
             syncScopeFilter()
             await store.load(ledgerId: id)
-            await memberStore.load(ledgerId: id, myUserId: nil)
+            await memberStore.load(ledgerId: id)
             scheduleSummaryReload()
         }
         // The scope can change while this tab stays alive (switcher on the
@@ -205,13 +205,12 @@ struct JournalView: View {
     }
 
     /// The stat card shows when the window's share-based totals are
-    /// meaningful for the list below: not for guests (the dashboard
-    /// endpoint 403s them, same gating as the dashboard's own fetches) and
-    /// not in project scope (the totals are ledger-wide while the list is
-    /// project-only — the project's numbers live in its detail view).
+    /// meaningful for the list below: not in project scope (the totals
+    /// are ledger-wide while the list is project-only — the project's
+    /// numbers live in its detail view).
     private var showsStats: Bool {
-        guard let ledger = ledgerStore.activeLedger else { return false }
-        return !ledger.isGuest && scopedProject == nil
+        guard ledgerStore.activeLedger != nil else { return false }
+        return scopedProject == nil
     }
 
     /// The chart page's push payload and the stat card's summary fetch
@@ -221,9 +220,7 @@ struct JournalView: View {
     }
 
     /// The month view page's toolbar button (calendar icon, before the
-    /// chart button) — the dashboard's entry, re-surfaced here. Ungated
-    /// here: the capsule group below owns the non-guest gate (guests 403
-    /// the daily-summary report the calendar's days come from).
+    /// chart button) — the dashboard's entry, re-surfaced here.
     private var monthCalendarButton: some View {
         Button {
             isShowingMonthCalendar = true
@@ -259,14 +256,13 @@ struct JournalView: View {
 
     /// The calendar and stats buttons as ONE trailing capsule with a
     /// hairline divider between them (the shared ToolbarDividerGroup).
-    /// The calendar needs any non-guest ledger (the group's gate); the
-    /// stats button additionally hides in project scope (showsStats —
-    /// the report endpoints 403 guests and the ledger-wide numerals
-    /// would misdescribe a project-only list), and the divider follows
-    /// that gate so no lone hairline survives a hide.
+    /// The stats button additionally hides in project scope (showsStats —
+    /// the ledger-wide numerals would misdescribe a project-only list),
+    /// and the divider follows that gate so no lone hairline survives a
+    /// hide.
     @ViewBuilder
     private var calendarStatsGroup: some View {
-        if ledgerStore.activeLedger?.isGuest == false {
+        if ledgerStore.activeLedger != nil {
             ToolbarDividerGroup(showsDivider: showsStats) {
                 monthCalendarButton
             } trailing: {
@@ -330,12 +326,11 @@ struct JournalView: View {
     }
 
     /// The project currently claiming scope in the ledger switcher — an
-    /// explicit selection for any role, the auto-picked first project for
-    /// guests. A non-nil scope limits the journal to that project's
-    /// entries; unassigned entries only surface ledger-wide.
+    /// explicit selection. A non-nil scope limits the journal to that
+    /// project's entries; unassigned entries only surface ledger-wide.
     private var scopedProject: QianlaiProject? {
         guard let ledger = ledgerStore.activeLedger else { return nil }
-        return appProjectStore.scopedProject(in: ledger.id, isGuestLedger: ledger.isGuest)
+        return appProjectStore.scopedProject(in: ledger.id)
     }
 
     /// Forces the store's project filter onto the switcher's scope. Runs

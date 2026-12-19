@@ -8,8 +8,7 @@
 import SwiftUI
 
 /// Projects of the active ledger: a list that drills into a project detail
-/// with the income/expense statement, the equal-split settlement, member
-/// management, and project-scoped invite codes.
+/// with the income/expense statement and the equal-split settlement.
 struct ProjectsView: View {
     @Environment(LedgerStore.self) private var ledgerStore
     @Environment(ProjectStore.self) private var projectStore
@@ -65,7 +64,7 @@ struct ProjectsView: View {
         }
         .appBackgroundSink()
         .toolbar {
-            if LedgerPolicy.canManageProjects(role: ledger.myRole, ledgerActive: ledger.isActive) {
+            if ledger.isActive {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         isShowingNewProject = true
@@ -104,7 +103,6 @@ private struct ProjectListRow: View {
                 }
             }
             HStack(spacing: 12) {
-                Label("\(project.members.count)", systemImage: "person.2")
                 Label("\(project.entryCount)", systemImage: "list.bullet")
                 if let start = project.startDate {
                     Text(start, style: .date)
@@ -117,13 +115,12 @@ private struct ProjectListRow: View {
     }
 }
 
-/// One project: statement, settlement, members, invites, and management
-/// actions. Re-resolves the project from the store so edits stay live.
+/// One project: statement, settlement, and management actions. Re-resolves
+/// the project from the store so edits stay live.
 struct ProjectDetailView: View {
     @Environment(LedgerStore.self) private var ledgerStore
     @Environment(ProjectStore.self) private var projectStore
     @Environment(ReportStore.self) private var reportStore
-    @Environment(AuthManager.self) private var auth
     @Environment(ToastCenter.self) private var toast
     @Environment(\.locale) private var locale
 
@@ -146,7 +143,6 @@ struct ProjectDetailView: View {
 
     private enum DetailAction: Hashable {
         case delete
-        case leave
     }
 
     /// Re-resolves the project from the active ledger's cached list so
@@ -160,12 +156,12 @@ struct ProjectDetailView: View {
     private var ledger: QianlaiLedger? { ledgerStore.activeLedger }
 
     private var canManage: Bool {
-        guard let ledger else { return false }
-        return LedgerPolicy.canManageProjects(role: ledger.myRole, ledgerActive: ledger.isActive)
+        ledgerStore.activeLedger?.isActive == true
     }
 
+    /// Single-user semantics: the install identity owns every ledger.
     private var isOwner: Bool {
-        ledger.map { LedgerPolicy.isOwner($0.myRole) } ?? false
+        ledgerStore.activeLedger != nil
     }
 
     var body: some View {
@@ -219,10 +215,6 @@ struct ProjectDetailView: View {
                     Button(L10n.string("projects.delete", defaultValue: "Delete Project"), role: .destructive) {
                         Task { await deleteProject() }
                     }
-                case .leave:
-                    Button(L10n.string("projects.leave", defaultValue: "Leave Project"), role: .destructive) {
-                        Task { await leaveProject() }
-                    }
                 }
             }
             Button(L10n.string("common.cancel", defaultValue: "Cancel"), role: .cancel) {}
@@ -230,8 +222,6 @@ struct ProjectDetailView: View {
             switch confirmation {
             case .delete:
                 Text(L10n.string("projects.removeFooter", defaultValue: "Its records are kept but become unassigned."))
-            case .leave:
-                Text(L10n.string("projects.leaveFooter", defaultValue: "You will no longer see or record in this project."))
             case .none:
                 Text("")
             }
@@ -369,7 +359,7 @@ struct ProjectDetailView: View {
         } footer: {
             Text(L10n.string(
                 "projects.settlementFooter",
-                defaultValue: "Entries tagged with members split among them; untagged entries split across all members."
+                defaultValue: "Entries tagged with people split among them; untagged entries split across everyone."
             ))
         }
     }
@@ -400,21 +390,9 @@ struct ProjectDetailView: View {
                     Label(L10n.string("projects.delete", defaultValue: "Delete Project"), systemImage: "trash")
                 }
             }
-            if isProjectMember(project) {
-                Button(role: .destructive) {
-                    confirmation = .leave
-                } label: {
-                    Label(L10n.string("projects.leave", defaultValue: "Leave Project"), systemImage: "rectangle.portrait.and.arrow.right")
-                }
-            }
         } label: {
             Image(systemName: "ellipsis.circle")
         }
-    }
-
-    private func isProjectMember(_ project: QianlaiProject) -> Bool {
-        guard let myUserId = auth.currentUser?.id else { return false }
-        return project.members.contains { $0.userId == myUserId }
     }
 
     private func toggleArchive(_ project: QianlaiProject) async {
@@ -440,33 +418,15 @@ struct ProjectDetailView: View {
         }
     }
 
-    private func leaveProject() async {
-        guard let ledger else { return }
-        do {
-            // Refreshes the ledger list too — a guest leaving their last
-            // project loses the ledger itself — then re-selects the first
-            // remaining ledger/project, or the dashboard's empty state.
-            try await projectStore.leaveAndReselect(
-                ledgerId: ledger.id,
-                projectId: projectId,
-                in: ledgerStore
-            )
-            toast.show(L10n.string("projects.leftProject", defaultValue: "You left the project"))
-        } catch {
-            toast.show(error.localizedDescription)
-        }
-    }
 }
 
-/// One member's settlement summary row, shared by the project page's
-/// member rows and the member settlement detail page's header card: avatar,
-/// name, and paid/share figures on the left, the signed balance as the hero
-/// figure on the right — status caption above it (receives/owes/settled),
-/// both tinted by the balance's sign. Chrome-free; mounts carry the card
-/// surface.
+/// One person's settlement summary row, shared by the project page's
+/// settlement rows and the person settlement detail page's header card:
+/// avatar, name, and paid/share figures on the left, the signed balance as
+/// the hero figure on the right — status caption above it
+/// (receives/owes/settled), both tinted by the balance's sign. Chrome-free;
+/// mounts carry the card surface.
 struct SettlementSummaryLabel: View {
-    @Environment(AuthManager.self) private var auth
-
     let row: ProjectSettlementRow
     let ledger: QianlaiLedger
 
@@ -510,18 +470,15 @@ struct SettlementSummaryLabel: View {
         return L10n.string("projects.balanceSettled", defaultValue: "Settled up")
     }
 
-    /// Rounded initial-with-avatar from the settlement rows.
+    /// Rounded monogram circle from the settlement rows.
     private var avatar: some View {
         let initial = String(row.name.prefix(1)).uppercased()
-        return CachedAvatarImage(
-            url: ProfileStore.absoluteAvatarURL(row.avatar, baseURL: auth.apiBaseURL),
-            initial: initial
-        )
-        .font(.caption.weight(.semibold))
-        .foregroundStyle(.white)
-        .frame(width: 36, height: 36)
-        .background(Circle().fill(Color.accentColor.opacity(0.85)))
-        .clipShape(Circle())
+        return Text(initial)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white)
+            .frame(width: 36, height: 36)
+            .background(Circle().fill(Color.accentColor.opacity(0.85)))
+            .clipShape(Circle())
     }
 }
 
@@ -659,45 +616,6 @@ struct ProjectFormView: View {    @Environment(\.dismiss) private var dismiss
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
-        }
-    }
-}
-
-/// Live invite QR for one project. Redeemers join the ledger as guests
-/// scoped to exactly this project. Codes are minted on demand and expire
-/// after a minute, so the QR refreshes itself while the view is open.
-struct ProjectInviteView: View {
-    @Environment(\.dismiss) private var dismiss
-
-    let ledgerId: String
-    let project: QianlaiProject
-
-    @State private var projectStore = ProjectStore()
-
-    var body: some View {
-        Form {
-            Section {
-                LiveInviteQR {
-                    try await projectStore.mintInvite(
-                        ledgerId: ledgerId,
-                        projectId: project.id
-                    )
-                }
-                .frame(maxWidth: .infinity)
-                .listRowBackground(Color.clear)
-            } footer: {
-                Text(L10n.string(
-                    "projects.inviteFooter",
-                    defaultValue: "Anyone who scans the QR joins this project — they can only see and record expenses of this project, without becoming a ledger member. The QR refreshes automatically; each code works for one minute."
-                ))
-            }
-        }
-        .navigationTitle(Text(L10n.string("projects.invite", defaultValue: "Invite via Code")))
-        .inlineNavigationBarTitle()
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button(L10n.string("common.done", defaultValue: "Done")) { dismiss() }
-            }
         }
     }
 }

@@ -10,11 +10,10 @@ import Foundation
 import Observation
 
 /// Projects of the active ledger: list, report (income/expense + equal-split
-/// settlement), member management, and project-scoped invite codes.
+/// settlement), and project-scoped quick entry.
 @MainActor
 @Observable
 final class ProjectStore {
-    let client = APIClient.shared
 
     private static let selectedProjectKey = "qianlai.selectedProjectId"
 
@@ -207,16 +206,11 @@ final class ProjectStore {
     }
 
     private func fetch(ledgerId: String) async throws -> [QianlaiProject] {
-        // Local branch (C3): the project list reads from the on-device store.
-        if LocalStoreGateway.shared.isLocal(ledgerId),
-           let reportRepository = LocalStoreGateway.shared.reportRepository {
-            return try await reportRepository.projects(ledgerId: ledgerId)
+        // The project list reads from the on-device store.
+        guard let reportRepository = LocalStoreGateway.shared.reportRepository else {
+            throw LocalStoreError.storageUnavailable
         }
-        let response: ProjectsResponse = try await client.request(
-            "GET",
-            "bookkeeping/ledgers/\(ledgerId)/projects"
-        )
-        return response.projects
+        return try await reportRepository.projects(ledgerId: ledgerId)
     }
 
     /// Cached projects for any ledger this user has access to. Returns an
@@ -235,27 +229,22 @@ final class ProjectStore {
     }
 
     /// The project currently claiming scope in `ledger`: an explicit
-    /// selection resolves against that ledger's cached list for any role;
-    /// guest ledgers additionally fall back to the auto-picked first
-    /// project, since their members default to project scope. Full-role
-    /// ledgers default to ledger-wide scope (nil) until a project is
-    /// explicitly selected.
+    /// selection resolves against that ledger's cached list. Ledger-wide
+    /// scope (nil) is the default until a project is explicitly selected.
     ///
-    /// Archived projects never claim scope — the server refuses every
-    /// write into them, so a selection that turned archived after being
-    /// stored (cold start, another device) degrades to ledger-wide scope,
-    /// and a guest ledger falls through to its first active project. The
+    /// Archived projects never claim scope — every write into them is
+    /// refused, so a selection that turned archived after being stored
+    /// (cold start, another device) degrades to ledger-wide scope. The
     /// stale id stays stored: unarchiving restores the scope on the next
     /// resolution.
-    func scopedProject(in ledgerId: String, isGuestLedger: Bool) -> QianlaiProject? {
+    func scopedProject(in ledgerId: String) -> QianlaiProject? {
         let projects = projects(for: ledgerId)
         if let selectedProjectId,
            let project = projects.first(where: { $0.id == selectedProjectId }),
            project.isActive {
             return project
         }
-        guard isGuestLedger else { return nil }
-        return projects.first { $0.isActive }
+        return nil
     }
 
     func select(_ id: String?) {
@@ -275,28 +264,16 @@ final class ProjectStore {
         }
     }
 
-    /// Publishes the quick-entry/dashboard scope (explicit selection, or
-    /// the auto-picked first project on guest ledgers) to the widget mirror
-    /// and refreshes widget timelines. `matchingLedger` skips writes from
-    /// loads of a non-active ledger — the mirror must only ever describe
-    /// the ledger the widgets would target. Guest ledgers participate
-    /// fully here: their project is the one scope the invited member may
-    /// see, in the summary widget included.
+    /// Publishes the quick-entry/dashboard scope (an explicit selection)
+    /// to the widget mirror and refreshes widget timelines.
+    /// `matchingLedger` skips writes from loads of a non-active ledger —
+    /// the mirror must only ever describe the ledger the widgets would
+    /// target. The scope rides the local project snapshot, so the widgets
+    /// present the scoped project without any fetch.
     private func mirrorScopedProject(matchingLedger: String? = nil) {
         guard let activeLedgerId = WidgetDataStore.loadAppActiveLedgerId() else { return }
         if let matchingLedger, matchingLedger != activeLedgerId { return }
-        // A LOCAL active ledger claims no widget scope (T4.1/AC4.3): the
-        // summary widget can only fetch project statements from the server,
-        // and a local ledger has no server resource — mirroring its project
-        // would send the widget into a fetch that can never succeed. The
-        // scope stays nil, so the widgets present the ledger itself.
-        if WidgetDataStore.loadActiveLedger()?.isLocal == true {
-            WidgetDataStore.saveScopedProject(nil)
-            WidgetSync.reloadTimelines()
-            return
-        }
-        let isGuestLedger = WidgetDataStore.loadAppActiveLedgerIsGuest()
-        let project = scopedProject(in: activeLedgerId, isGuestLedger: isGuestLedger)
+        let project = scopedProject(in: activeLedgerId)
         WidgetDataStore.saveScopedProject(
             project.map { WidgetScopedProject(id: $0.id, ledgerId: $0.ledgerId, name: $0.name) }
         )
@@ -312,57 +289,14 @@ final class ProjectStore {
            let cached: ProjectReport = Self.cache.read(key: key, as: ProjectReport.self) {
             report = cached
         }
-        // Local branch (C3): the report computes from the on-device store.
-        if LocalStoreGateway.shared.isLocal(ledgerId),
-           let reportRepository = LocalStoreGateway.shared.reportRepository {
-            let requestID = UUID()
-            reportRequestID = requestID
-            reportLoadTask?.cancel()
-            let task = Task(priority: .userInitiated) { () -> Result<ProjectReport, Error> in
-                do {
-                    return .success(try await reportRepository.projectReport(ledgerId: ledgerId, projectId: projectId))
-                } catch {
-                    return .failure(error)
-                }
-            }
-            reportLoadTask = task
-            let result = await task.value
-            guard reportRequestID == requestID else { return }
-            switch result {
-            case .success(let loaded):
-                report = loaded
-                Self.cache.write(key: key, payload: loaded)
-                // Keep the summary widget's project-mode fallback fresh —
-                // the same duty the cloud path performs.
-                if WidgetDataStore.loadScopedProject()?.id == loaded.project.id {
-                    WidgetDataStore.saveProjectSnapshot(
-                        WidgetProjectSnapshot(
-                            project: WidgetScopedProject(
-                                id: loaded.project.id,
-                                ledgerId: loaded.project.ledgerId,
-                                name: loaded.project.name
-                            ),
-                            report: loaded
-                        )
-                    )
-                    WidgetSync.reloadTimelines()
-                }
-            case .failure(let error):
-                if Self.isCancellation(error) {
-                    return
-                }
-                report = nil
-            }
-            return
-        }
-        let path = "bookkeeping/ledgers/\(ledgerId)/projects/\(projectId)/report"
+        // The report computes from the on-device store.
+        guard let reportRepository = LocalStoreGateway.shared.reportRepository else { return }
         let requestID = UUID()
         reportRequestID = requestID
         reportLoadTask?.cancel()
-        let client = self.client
         let task = Task(priority: .userInitiated) { () -> Result<ProjectReport, Error> in
             do {
-                return .success(try await client.request("GET", path))
+                return .success(try await reportRepository.projectReport(ledgerId: ledgerId, projectId: projectId))
             } catch {
                 return .failure(error)
             }
@@ -370,13 +304,11 @@ final class ProjectStore {
         reportLoadTask = task
         let result = await task.value
         guard reportRequestID == requestID else { return }
-
         switch result {
         case .success(let loaded):
             report = loaded
             Self.cache.write(key: key, payload: loaded)
-            // Keep the summary widget's project-mode fallback fresh — only
-            // when the loaded report is the currently mirrored scope.
+            // Keep the summary widget's project-mode snapshot fresh.
             if WidgetDataStore.loadScopedProject()?.id == loaded.project.id {
                 WidgetDataStore.saveProjectSnapshot(
                     WidgetProjectSnapshot(
@@ -391,21 +323,11 @@ final class ProjectStore {
                 WidgetSync.reloadTimelines()
             }
         case .failure(let error):
-            if Self.isCancellation(error) {
+            if error is CancellationError {
                 return
             }
             report = nil
         }
-    }
-
-    private static func isCancellation(_ error: Error) -> Bool {
-        if error is CancellationError { return true }
-        if let apiError = error as? APIError,
-           case .transport(let urlError) = apiError,
-           urlError.code == .cancelled {
-            return true
-        }
-        return false
     }
 
     // MARK: - CRUD
@@ -417,24 +339,13 @@ final class ProjectStore {
         startDate: Date?,
         endDate: Date?
     ) async throws {
-        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) {
-            _ = try await write.createProject(
-                ledgerId: ledgerId, creatorId: LocalIdentity.userId,
-                name: name, description: description,
-                startDate: startDate, endDate: endDate
-            )
-            await load(ledgerId: ledgerId, force: true)
-            return
+        guard let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) else {
+            throw LocalStoreError.storageUnavailable
         }
-        _ = try await client.send(
-            "POST",
-            "bookkeeping/ledgers/\(ledgerId)/projects",
-            body: CreateProjectBody(
-                name: name,
-                description: description,
-                startDate: startDate,
-                endDate: endDate
-            )
+        _ = try await write.createProject(
+            ledgerId: ledgerId, creatorId: LocalIdentity.userId,
+            name: name, description: description,
+            startDate: startDate, endDate: endDate
         )
         await load(ledgerId: ledgerId, force: true)
     }
@@ -447,226 +358,38 @@ final class ProjectStore {
         startDate: Date?,
         endDate: Date?
     ) async throws {
-        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) {
-            try await write.updateProject(
-                ledgerId: ledgerId, projectId: project.id,
-                name: name, description: description, status: nil,
-                startDate: startDate, endDate: endDate
-            )
-            await load(ledgerId: ledgerId, force: true)
-            return
+        guard let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) else {
+            throw LocalStoreError.storageUnavailable
         }
-        _ = try await client.send(
-            "PATCH",
-            "bookkeeping/ledgers/\(ledgerId)/projects/\(project.id)",
-            body: UpdateProjectBody(
-                name: name,
-                description: description,
-                clearDescription: description == nil,
-                startDate: startDate,
-                endDate: endDate,
-                status: nil
-            )
+        try await write.updateProject(
+            ledgerId: ledgerId, projectId: project.id,
+            name: name, description: description, status: nil,
+            startDate: startDate, endDate: endDate
         )
         await load(ledgerId: ledgerId, force: true)
     }
 
     func setStatus(ledgerId: String, _ project: QianlaiProject, active: Bool) async throws {
-        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) {
-            try await write.updateProject(
-                ledgerId: ledgerId, projectId: project.id,
-                name: nil, description: nil,
-                status: active ? "active" : "archived",
-                startDate: nil, endDate: nil
-            )
-            await load(ledgerId: ledgerId, force: true)
-            return
+        guard let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) else {
+            throw LocalStoreError.storageUnavailable
         }
-        _ = try await client.send(
-            "PATCH",
-            "bookkeeping/ledgers/\(ledgerId)/projects/\(project.id)",
-            body: UpdateProjectBody(
-                name: nil,
-                description: nil,
-                clearDescription: false,
-                startDate: nil,
-                endDate: nil,
-                status: active ? "active" : "archived"
-            )
+        try await write.updateProject(
+            ledgerId: ledgerId, projectId: project.id,
+            name: nil, description: nil,
+            status: active ? "active" : "archived",
+            startDate: nil, endDate: nil
         )
         await load(ledgerId: ledgerId, force: true)
     }
 
     func delete(ledgerId: String, _ project: QianlaiProject) async throws {
-        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) {
-            try await write.deleteProject(ledgerId: ledgerId, projectId: project.id)
-            if selectedProjectId == project.id {
-                setSelectedProjectId(nil)
-            }
-            await load(ledgerId: ledgerId, force: true)
-            return
+        guard let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) else {
+            throw LocalStoreError.storageUnavailable
         }
-        _ = try await client.send(
-            "DELETE",
-            "bookkeeping/ledgers/\(ledgerId)/projects/\(project.id)"
-        )
+        try await write.deleteProject(ledgerId: ledgerId, projectId: project.id)
         if selectedProjectId == project.id {
             setSelectedProjectId(nil)
         }
         await load(ledgerId: ledgerId, force: true)
     }
-
-    // MARK: - Members
-
-    func addMember(ledgerId: String, projectId: String, userId: String) async throws {
-        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) {
-            try await write.addProjectMember(ledgerId: ledgerId, projectId: projectId, userId: userId)
-            await load(ledgerId: ledgerId, force: true)
-            return
-        }
-        _ = try await client.send(
-            "POST",
-            "bookkeeping/ledgers/\(ledgerId)/projects/\(projectId)/members",
-            body: AddProjectMemberBody(userId: userId)
-        )
-        await load(ledgerId: ledgerId, force: true)
-    }
-
-    func removeMember(ledgerId: String, projectId: String, userId: String) async throws {
-        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) {
-            try await write.removeProjectMember(ledgerId: ledgerId, projectId: projectId, userId: userId)
-            await load(ledgerId: ledgerId, force: true)
-            return
-        }
-        _ = try await client.send(
-            "DELETE",
-            "bookkeeping/ledgers/\(ledgerId)/projects/\(projectId)/members/\(userId)"
-        )
-        await load(ledgerId: ledgerId, force: true)
-    }
-
-    /// Leaves a project and re-resolves the active scope — the shared entry
-    /// point for every leave action (project detail page, manage sheet), so
-    /// the follow-up can't drift between call sites.
-    ///
-    /// A project outsider dropping their last project row in this ledger
-    /// loses the ledger entirely (it only surfaced through that project
-    /// membership), so the ledger list is refreshed before the follow-up:
-    /// the left ledger may no longer exist for this user at all. When it
-    /// survives, its project list refreshes too — a mirror-syncing `load`
-    /// when it's the active ledger (guests auto-scope to the first
-    /// remaining project, full roles fall back to the ledger-wide view via
-    /// the cleared selection), a cache-only `refresh` for a background one.
-    /// When it's gone, its cached projects are dropped and a
-    /// formerly-active pointer is cleared — `activeLedger` falls through to
-    /// the default / first remaining ledger on its own, and an emptied
-    /// ledger list lands the dashboard on its create/empty state page.
-    func leaveAndReselect(
-        ledgerId: String,
-        projectId: String,
-        in ledgerStore: LedgerStore
-    ) async throws {
-        let wasActive = ledgerStore.activeLedger?.id == ledgerId
-        try await leave(ledgerId: ledgerId, projectId: projectId)
-        await ledgerStore.load()
-        if ledgerStore.ledgers.contains(where: { $0.id == ledgerId }) {
-            if wasActive {
-                await load(ledgerId: ledgerId, force: true)
-            } else {
-                await refresh(ledgerId: ledgerId)
-            }
-        } else {
-            projectsByLedger[ledgerId] = nil
-            resolvedLedgerIds.remove(ledgerId)
-            if wasActive {
-                ledgerStore.setActive(nil)
-            }
-        }
-    }
-
-    func leave(ledgerId: String, projectId: String) async throws {
-        _ = try await client.send(
-            "POST",
-            "bookkeeping/ledgers/\(ledgerId)/projects/\(projectId)/leave"
-        )
-        if selectedProjectId == projectId {
-            setSelectedProjectId(nil)
-        }
-        // No auto-reload: use `leaveAndReselect` — it refreshes the ledger
-        // and project lists and re-resolves the active scope. Bare `leave`
-        // stays as the API-only layer.
-    }
-
-    /// Mints a project-scoped invite and returns it. Redeemers join as
-    /// guests scoped to exactly this project. Codes expire server-side
-    /// after a minute — callers showing a QR re-mint on a timer (see
-    /// `LiveInviteQR`).
-    func mintInvite(ledgerId: String, projectId: String) async throws -> ShareCode {
-        return try await client.request(
-            "POST",
-            "bookkeeping/ledgers/\(ledgerId)/share-codes",
-            body: CreateShareCodeBody(role: .guest, projectId: projectId)
-        )
-    }
-}
-
-// MARK: - Request bodies
-
-struct CreateProjectBody: Encodable {
-    var name: String
-    var description: String?
-    var startDate: Date?
-    var endDate: Date?
-}
-
-/// Manual encoding: `description` must travel as JSON null (to clear) versus
-/// being omitted (untouched); date fields omit when nil.
-struct UpdateProjectBody: Encodable {
-    var name: String?
-    var description: String?
-    var clearDescription: Bool
-    var startDate: Date?
-    var endDate: Date?
-    var status: String?
-
-    init(
-        name: String?,
-        description: String?,
-        clearDescription: Bool = false,
-        startDate: Date?,
-        endDate: Date?,
-        status: String?
-    ) {
-        self.name = name
-        self.description = description
-        self.clearDescription = clearDescription
-        self.startDate = startDate
-        self.endDate = endDate
-        self.status = status
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encodeIfPresent(name, forKey: .name)
-        if clearDescription {
-            try container.encodeNil(forKey: .description)
-        } else {
-            try container.encodeIfPresent(description, forKey: .description)
-        }
-        try container.encodeIfPresent(startDate, forKey: .startDate)
-        try container.encodeIfPresent(endDate, forKey: .endDate)
-        try container.encodeIfPresent(status, forKey: .status)
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case name
-        case description
-        case startDate
-        case endDate
-        case status
-    }
-}
-
-struct AddProjectMemberBody: Encodable {
-    var userId: String
 }

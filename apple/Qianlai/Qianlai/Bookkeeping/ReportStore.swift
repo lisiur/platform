@@ -17,7 +17,6 @@ import Observation
 @MainActor
 @Observable
 final class ReportStore {
-    let client = APIClient.shared
 
     /// The snapshot-cache binding — every report payload persists under
     /// its own query signature (see the key builders below), so a window
@@ -70,13 +69,9 @@ final class ReportStore {
     /// seed never reads another window's record. Opt-in, and only the
     /// app-root store passes true.
     ///
-    /// The seed is ungated with the same two caveats as StatsStore's.
-    /// Guests never fetch, and their dashboard task returns before the
-    /// ledger-switch clear in `load` could run — so the two budget cards
-    /// carry their own `!ledger.isGuest` mount gate instead, and a
-    /// guest's seeded payloads stay unpainted. And when the active
-    /// ledger differs from the meta one the first frames carry that
-    /// ledger's figures until the fetch corrects — the same
+    /// The seed is ungated with the same caveat as StatsStore's: when
+    /// the active ledger differs from the meta one the first frames
+    /// carry that ledger's figures until the fetch corrects — the same
     /// fetch-always-follows rule as every cache seed.
     init(seedLastLedger: Bool = false) {
         observeLocalDataChanges()
@@ -92,37 +87,6 @@ final class ReportStore {
             as: CategoryBudgetReport.self
         )
         ledgerId = meta.ledgerId
-    }
-
-    /// The one cached-report load: hydrate the surface from `key` when
-    /// empty, fetch, publish, persist on success, clear on failure — the
-    /// five report loads share this shape, and `assign`/`clear` touch the
-    /// caller's own property. Failure clears, the reports' established
-    /// semantics; a cold surface paints its cached report first and the
-    /// fetch silently corrects it. Every success also refreshes the
-    /// "last" ledger pointer the seeding initializer reads — ReportStore
-    /// is always scoped to the active ledger, so any record's write is a
-    /// fresh statement of which ledger the cache describes.
-    private func loadCached<P: Codable>(
-        path: String,
-        ledgerId: String,
-        key: String,
-        as type: P.Type,
-        isEmpty: () -> Bool,
-        assign: (P) -> Void,
-        clear: () -> Void
-    ) async {
-        if isEmpty(), let cached: P = Self.cache.read(key: key, as: type) {
-            assign(cached)
-        }
-        do {
-            let loaded: P = try await client.request("GET", path)
-            assign(loaded)
-            Self.cache.write(key: key, payload: loaded)
-            Self.cache.write(key: Self.lastKey, payload: LastReportMeta(ledgerId: ledgerId))
-        } catch {
-            clear()
-        }
     }
 
     /// The budget card's payload for `budgetMonth` — nil until the first
@@ -355,61 +319,36 @@ final class ReportStore {
     private func refreshWidgetSnapshot(ledgerId: String) async {
         let window = AppDates.monthWindow(containing: Date())
         guard !StatsSurfaceWatch.isLive(ledgerId: ledgerId, window: window) else { return }
-        let dashboard: Dashboard?
-        if LocalStoreGateway.shared.isLocal(ledgerId),
-           let reportRepository = LocalStoreGateway.shared.reportRepository {
-            dashboard = try? await reportRepository.dashboard(
-                ledgerId: ledgerId,
-                from: window.from,
-                to: window.to,
-                filter: .unfiltered,
-                shareMode: .members,
-                viewerUserId: LocalIdentity.userId
-            )
-        } else {
-            dashboard = try? await client.request(
-                "GET",
-                ReportPaths.dashboard(ledgerId: ledgerId, window: window)
-            )
-        }
+        guard let reportRepository = LocalStoreGateway.shared.reportRepository else { return }
+        let dashboard = try? await reportRepository.dashboard(
+            ledgerId: ledgerId,
+            from: window.from,
+            to: window.to,
+            filter: .unfiltered,
+            shareMode: .members,
+            viewerUserId: LocalIdentity.userId
+        )
         if let dashboard {
             WidgetSnapshotSync.publishIfCurrentMonth(dashboard, ledgerId: ledgerId, window: window)
         }
     }
 
-    /// One budget report fetch; a failure clears the card (guests 403 —
-    /// callers gate the card the same way as the dashboard). Local branch:
-    /// the aggregation twin (no network, always available).
+    /// One budget report fetch: the aggregation twin (no network, always
+    /// available).
     private func loadBudgetReport(ledgerId: String, month: YearMonth) async {
-        if LocalStoreGateway.shared.isLocal(ledgerId),
-           let reportRepository = LocalStoreGateway.shared.reportRepository {
-            let report = try? await reportRepository.budgetReport(
-                ledgerId: ledgerId,
-                year: month.year,
-                month: month.month,
-                tzOffsetMinutes: AppDates.localTzOffsetMinutes
-            )
-            budget = report
-            Self.cache.write(
-                key: Self.budgetKey(ledgerId: ledgerId, month: month),
-                payload: report
-            )
-            Self.cache.write(key: Self.lastKey, payload: LastReportMeta(ledgerId: ledgerId))
-            return
-        }
-        await loadCached(
-            path: "bookkeeping/ledgers/\(ledgerId)/reports/budget" + ApiQuery.build([
-                ("year", String(month.year)),
-                ("month", String(month.month)),
-                ("tzOffsetMinutes", String(AppDates.localTzOffsetMinutes)),
-            ]),
+        guard let reportRepository = LocalStoreGateway.shared.reportRepository else { return }
+        let report = try? await reportRepository.budgetReport(
             ledgerId: ledgerId,
-            key: Self.budgetKey(ledgerId: ledgerId, month: month),
-            as: BudgetReport.self,
-            isEmpty: { budget == nil },
-            assign: { budget = $0 },
-            clear: { budget = nil }
+            year: month.year,
+            month: month.month,
+            tzOffsetMinutes: AppDates.localTzOffsetMinutes
         )
+        budget = report
+        Self.cache.write(
+            key: Self.budgetKey(ledgerId: ledgerId, month: month),
+            payload: report
+        )
+        Self.cache.write(key: Self.lastKey, payload: LastReportMeta(ledgerId: ledgerId))
     }
 
     /// Refetches just the budget report — after a budget settings write —
@@ -422,32 +361,16 @@ final class ReportStore {
         )
     }
 
-    /// One category-budget report fetch; a failure clears the card (guests
-    /// 403 — callers gate the card the same way as the dashboard).
+    /// One category-budget report fetch; a failure clears the card.
     func loadCategoryBudget(ledgerId: String, year: Int) async {
-        if LocalStoreGateway.shared.isLocal(ledgerId),
-           let reportRepository = LocalStoreGateway.shared.reportRepository {
-            let report = try? await reportRepository.categoryBudgetReport(ledgerId: ledgerId, year: year)
-            categoryBudget = report
-            Self.cache.write(
-                key: Self.categoryBudgetKey(ledgerId: ledgerId, year: year),
-                payload: report
-            )
-            Self.cache.write(key: Self.lastKey, payload: LastReportMeta(ledgerId: ledgerId))
-            return
-        }
-        await loadCached(
-            path: "bookkeeping/ledgers/\(ledgerId)/reports/category-budgets" + ApiQuery.build([
-                ("year", String(year)),
-                ("tzOffsetMinutes", String(AppDates.localTzOffsetMinutes)),
-            ]),
-            ledgerId: ledgerId,
+        guard let reportRepository = LocalStoreGateway.shared.reportRepository else { return }
+        let report = try? await reportRepository.categoryBudgetReport(ledgerId: ledgerId, year: year)
+        categoryBudget = report
+        Self.cache.write(
             key: Self.categoryBudgetKey(ledgerId: ledgerId, year: year),
-            as: CategoryBudgetReport.self,
-            isEmpty: { categoryBudget == nil },
-            assign: { categoryBudget = $0 },
-            clear: { categoryBudget = nil }
+            payload: report
         )
+        Self.cache.write(key: Self.lastKey, payload: LastReportMeta(ledgerId: ledgerId))
     }
 
     /// Refetches just the category budget report — after a category budget
@@ -461,145 +384,88 @@ final class ReportStore {
     /// One-shot share-based summary for an explicit window (the journal's
     /// stat card), optionally scoped to the journal's structural filters —
     /// a filtered window's totals then describe exactly the list's rows.
-    /// The dashboard endpoint takes from/to like the windowed reports, but
-    /// nothing here touches the published state. nil on failure — guests
-    /// 403 (callers gate the card), and a failed fetch just keeps the
-    /// previous totals.
+    /// Nothing here touches the published state. nil on failure — a failed
+    /// read just keeps the previous totals.
     func windowSummary(
         from: Date,
         to: Date,
         filters: StatsFilters? = nil
     ) async -> Dashboard? {
-        guard let ledgerId else { return nil }
-        if LocalStoreGateway.shared.isLocal(ledgerId),
-           let reportRepository = LocalStoreGateway.shared.reportRepository {
-            var local = LocalJournalFilter()
-            local.from = from
-            local.to = AppDates.localEndOfDay(to)
-            if let filters {
-                local.participantUserId = filters.participantUserId
-                local.projectId = filters.projectId
-                local.accountId = filters.accountId
-                local.parentAccountId = filters.parentAccountId
-                local.kind = filters.kind
-                local.budgetExcluded = filters.budgetExcluded
-                local.countsInLedger = filters.notCountedOnly == true ? false : nil
-            }
-            return try? await reportRepository.windowSummary(
-                ledgerId: ledgerId,
-                from: from,
-                to: to,
-                filter: local,
-                viewerUserId: LocalIdentity.userId
-            )
+        guard let ledgerId,
+              let reportRepository = LocalStoreGateway.shared.reportRepository
+        else { return nil }
+        var local = LocalJournalFilter()
+        local.from = from
+        local.to = AppDates.localEndOfDay(to)
+        if let filters {
+            local.participantUserId = filters.participantUserId
+            local.projectId = filters.projectId
+            local.accountId = filters.accountId
+            local.parentAccountId = filters.parentAccountId
+            local.kind = filters.kind
+            local.budgetExcluded = filters.budgetExcluded
+            local.countsInLedger = filters.notCountedOnly == true ? false : nil
         }
-        var pairs: [(String, String?)] = [
-            ("from", ApiQuery.iso(from)),
-            ("to", ApiQuery.iso(AppDates.localEndOfDay(to))),
-        ]
-        if let filters, !filters.isEmpty {
-            pairs += filters.queryPairs
-            pairs.append(("shareMode", filters.shareMode.rawValue))
-        }
-        let query = ApiQuery.build(pairs)
-        return try? await client.request(
-            "GET",
-            "bookkeeping/ledgers/\(ledgerId)/reports/dashboard\(query)"
+        return try? await reportRepository.windowSummary(
+            ledgerId: ledgerId,
+            from: from,
+            to: to,
+            filter: local,
+            viewerUserId: LocalIdentity.userId
         )
     }
 
     func loadTrialBalance() async {
-        guard let ledgerId else { return }
+        guard let ledgerId,
+              let reportRepository = LocalStoreGateway.shared.reportRepository
+        else { return }
         isLoadingTrialBalance = true
         defer { isLoadingTrialBalance = false }
-        if LocalStoreGateway.shared.isLocal(ledgerId),
-           let reportRepository = LocalStoreGateway.shared.reportRepository {
-            let report = try? await reportRepository.trialBalance(
-                ledgerId: ledgerId, from: fromDate, to: toDate
-            )
-            trialBalance = report
-            Self.cache.write(
-                key: Self.windowKey("trial", ledgerId: ledgerId, from: nil, to: toDate),
-                payload: report
-            )
-            Self.cache.write(key: Self.lastKey, payload: LastReportMeta(ledgerId: ledgerId))
-            return
-        }
-        await loadCached(
-            path: "bookkeeping/ledgers/\(ledgerId)/reports/trial-balance" + ApiQuery.build([
-                ("to", toDate.map { ApiQuery.iso(AppDates.localEndOfDay($0)) }),
-            ]),
-            ledgerId: ledgerId,
-            key: Self.windowKey("trial", ledgerId: ledgerId, from: nil, to: toDate),
-            as: TrialBalance.self,
-            isEmpty: { trialBalance == nil },
-            assign: { trialBalance = $0 },
-            clear: { trialBalance = nil }
+        let report = try? await reportRepository.trialBalance(
+            ledgerId: ledgerId, from: fromDate, to: toDate
         )
+        trialBalance = report
+        Self.cache.write(
+            key: Self.windowKey("trial", ledgerId: ledgerId, from: nil, to: toDate),
+            payload: report
+        )
+        Self.cache.write(key: Self.lastKey, payload: LastReportMeta(ledgerId: ledgerId))
     }
 
     func loadIncomeStatement() async {
-        guard let ledgerId else { return }
+        guard let ledgerId,
+              let reportRepository = LocalStoreGateway.shared.reportRepository
+        else { return }
         isLoadingStatement = true
         defer { isLoadingStatement = false }
-        if LocalStoreGateway.shared.isLocal(ledgerId),
-           let reportRepository = LocalStoreGateway.shared.reportRepository {
-            let report = try? await reportRepository.incomeStatement(
-                ledgerId: ledgerId,
-                from: fromDate,
-                to: toDate,
-                viewerUserId: LocalIdentity.userId
-            )
-            incomeStatement = report
-            Self.cache.write(
-                key: Self.windowKey("statement", ledgerId: ledgerId, from: fromDate, to: toDate),
-                payload: report
-            )
-            Self.cache.write(key: Self.lastKey, payload: LastReportMeta(ledgerId: ledgerId))
-            return
-        }
-        await loadCached(
-            path: "bookkeeping/ledgers/\(ledgerId)/reports/income-statement" + ApiQuery.build([
-                ("from", fromDate.map { ApiQuery.iso($0) }),
-                ("to", toDate.map { ApiQuery.iso(AppDates.localEndOfDay($0)) }),
-            ]),
+        let report = try? await reportRepository.incomeStatement(
             ledgerId: ledgerId,
-            key: Self.windowKey("statement", ledgerId: ledgerId, from: fromDate, to: toDate),
-            as: IncomeStatement.self,
-            isEmpty: { incomeStatement == nil },
-            assign: { incomeStatement = $0 },
-            clear: { incomeStatement = nil }
+            from: fromDate,
+            to: toDate,
+            viewerUserId: LocalIdentity.userId
         )
+        incomeStatement = report
+        Self.cache.write(
+            key: Self.windowKey("statement", ledgerId: ledgerId, from: fromDate, to: toDate),
+            payload: report
+        )
+        Self.cache.write(key: Self.lastKey, payload: LastReportMeta(ledgerId: ledgerId))
     }
 
     func loadMemberTurnover() async {
-        guard let ledgerId else { return }
+        guard let ledgerId,
+              let reportRepository = LocalStoreGateway.shared.reportRepository
+        else { return }
         isLoadingTurnover = true
         defer { isLoadingTurnover = false }
-        if LocalStoreGateway.shared.isLocal(ledgerId),
-           let reportRepository = LocalStoreGateway.shared.reportRepository {
-            let report = try? await reportRepository.memberTurnover(
-                ledgerId: ledgerId, from: fromDate, to: toDate
-            )
-            memberTurnover = report
-            Self.cache.write(
-                key: Self.windowKey("turnover", ledgerId: ledgerId, from: fromDate, to: toDate),
-                payload: report
-            )
-            Self.cache.write(key: Self.lastKey, payload: LastReportMeta(ledgerId: ledgerId))
-            return
-        }
-        await loadCached(
-            path: "bookkeeping/ledgers/\(ledgerId)/reports/member-turnover" + ApiQuery.build([
-                ("from", fromDate.map { ApiQuery.iso($0) }),
-                ("to", toDate.map { ApiQuery.iso(AppDates.localEndOfDay($0)) }),
-            ]),
-            ledgerId: ledgerId,
-            key: Self.windowKey("turnover", ledgerId: ledgerId, from: fromDate, to: toDate),
-            as: MemberTurnover.self,
-            isEmpty: { memberTurnover == nil },
-            assign: { memberTurnover = $0 },
-            clear: { memberTurnover = nil }
+        let report = try? await reportRepository.memberTurnover(
+            ledgerId: ledgerId, from: fromDate, to: toDate
         )
+        memberTurnover = report
+        Self.cache.write(
+            key: Self.windowKey("turnover", ledgerId: ledgerId, from: fromDate, to: toDate),
+            payload: report
+        )
+        Self.cache.write(key: Self.lastKey, payload: LastReportMeta(ledgerId: ledgerId))
     }
 }

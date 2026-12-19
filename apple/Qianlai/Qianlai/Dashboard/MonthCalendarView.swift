@@ -159,10 +159,8 @@ struct MonthCalendarView: View {
 
     /// The calendar's daily-summary fetch — the same payload the dashboard
     /// calendar card reads, at the members share mode, categories skipped
-    /// (nothing here consumes them). Guests 403 the endpoint, so they
-    /// fetch nothing; their calendar renders the lunar labels alone.
+    /// (nothing here consumes them).
     private func loadCalendar() async {
-        guard !ledger.isGuest else { return }
         await statsStore.load(
             ledgerId: ledger.id,
             window: AppDates.monthWindow(containing: selectedMonth.start),

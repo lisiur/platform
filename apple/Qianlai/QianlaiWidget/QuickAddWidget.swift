@@ -9,12 +9,11 @@ import WidgetKit
 import SwiftUI
 
 /// Standalone quick-add tile: one tap opens the app's quick-entry sheet via
-/// the `qianlai://quick-entry` deep link. The header names the target the
+/// the `qianlailocal://quick-entry` deep link. The header names the target the
 /// same way the app resolves it — the active ledger, or the project claiming
-/// quick-entry scope (explicit selection, auto-picked first project on guest
-/// ledgers) — read from the App Group mirror the app keeps fresh. Denial
-/// cases (no ledger, guest without project) are handled by the app's own
-/// alert on the deep-link path.
+/// quick-entry scope (an explicit selection) — read from the App Group
+/// mirror the app keeps fresh. Denial cases (no ledger) are handled by the
+/// app's own alert on the deep-link path.
 struct QuickAddWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "QianlaiQuickAdd", provider: QuickAddProvider()) { entry in
@@ -31,8 +30,6 @@ nonisolated struct QuickAddEntry: TimelineEntry {
     let ledgerName: String?
     /// The project claiming quick-entry scope; nil = ledger-wide.
     let scopedProjectName: String?
-    /// Whether that project belongs to a guest ledger (person-badged glyph).
-    let scopedProjectIsGuest: Bool
 }
 
 struct QuickAddProvider: TimelineProvider {
@@ -54,8 +51,7 @@ struct QuickAddProvider: TimelineProvider {
         QuickAddEntry(
             date: now,
             ledgerName: WidgetDataStore.loadActiveLedger()?.name,
-            scopedProjectName: WidgetDataStore.loadScopedProject()?.name,
-            scopedProjectIsGuest: WidgetDataStore.loadAppActiveLedgerIsGuest()
+            scopedProjectName: WidgetDataStore.loadScopedProject()?.name
         )
     }
 }
@@ -96,12 +92,12 @@ struct QuickAddEntryView: View {
     /// Top-left scope header, styled like the summary widget's ledger name
     /// (caption semibold, primary): a folder-tagged project name when a
     /// project claims scope, otherwise the active ledger; the app display
-    /// name when nothing is mirrored (signed out, no ledger yet).
+    /// name when nothing is mirrored (no ledger yet).
     @ViewBuilder
     private var scopeLine: some View {
         if let project = entry.scopedProjectName {
             HStack(spacing: 3) {
-                Image(systemName: entry.scopedProjectIsGuest ? "folder.badge.person.crop" : "folder")
+                Image(systemName: "folder")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                 Text(project)

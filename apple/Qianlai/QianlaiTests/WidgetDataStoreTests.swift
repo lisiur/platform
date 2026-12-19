@@ -30,85 +30,39 @@ final class WidgetDataStoreTests: XCTestCase {
         )
     }
 
-    func testSnapshotRoundtrip() {
-        XCTAssertNil(WidgetDataStore.loadSnapshot(defaults: defaults))
-        let snapshot = sampleSnapshot()
-        WidgetDataStore.saveSnapshot(snapshot, defaults: defaults)
-        XCTAssertEqual(WidgetDataStore.loadSnapshot(defaults: defaults), snapshot)
-    }
+    // MARK: - Local snapshot domain (T4.1 / AC4.3)
 
-    // MARK: - Local key domain (T4.1 / AC4.3)
-
-    private func ledger(
-        id: String,
-        storage: LedgerStorage,
-        isDefault: Bool = false
-    ) -> QianlaiLedger {
-        QianlaiLedger(
-            id: id, ownerId: "u1", name: id, description: nil,
-            currency: "CNY", status: "active", isDefault: isDefault,
-            createdAt: Date(), updatedAt: Date(), myRole: .owner,
-            membersCount: 1, shared: false, storage: storage
-        )
-    }
-
-    /// A LOCAL active ledger reads the `local.` key domain only: a stale
-    /// cloud-domain snapshot for a different ledger must never resurface
-    /// after a switch (the stale-snap-back guard the read side pins).
-    func testLoadSnapshotLocalActiveReadsLocalDomainOnly() {
-        let local = ledger(id: "local-1", storage: .local, isDefault: true)
+    /// The active ledger's snapshot reads the `local.` key domain only —
+    /// a snapshot for another ledger id must never resurface under the
+    /// active ledger's name after a switch (the stale-snap-back guard the
+    /// read side pins).
+    func testLoadSnapshotReadsLocalDomainWithIdGuard() {
+        let local = ledger(id: "local-1", isDefault: true)
         WidgetDataStore.saveActiveLedger(local, defaults: defaults)
         WidgetDataStore.saveActiveLedgerId(local.id, defaults: defaults)
 
-        // Only the cloud key holds data: the local ledger must not wear it.
-        WidgetDataStore.saveSnapshot(sampleSnapshot(ledgerId: "old-cloud"), defaults: defaults)
+        // A snapshot for a different ledger must not render.
+        WidgetDataStore.saveLocalSnapshot(sampleSnapshot(ledgerId: "old-ledger"), defaults: defaults)
         XCTAssertNil(WidgetDataStore.loadSnapshot(defaults: defaults))
 
-        // The local-domain snapshot for THIS ledger is the one that reads.
+        // The snapshot for THIS ledger is the one that reads.
         let localSnapshot = sampleSnapshot(ledgerId: local.id)
         WidgetDataStore.saveLocalSnapshot(localSnapshot, defaults: defaults)
         XCTAssertEqual(WidgetDataStore.loadSnapshot(defaults: defaults), localSnapshot)
-    }
 
-    /// A cloud active ledger ignores the local domain symmetrically —
-    /// and a local-domain snapshot whose id doesn't match the active
-    /// ledger (upgraded or deleted away) never renders.
-    func testLoadSnapshotCloudActiveIgnoresLocalDomainAndStaleIds() {
-        let cloud = ledger(id: "cloud-1", storage: .cloud, isDefault: true)
-        WidgetDataStore.saveActiveLedger(cloud, defaults: defaults)
-        WidgetDataStore.saveActiveLedgerId(cloud.id, defaults: defaults)
-
-        let localSnapshot = sampleSnapshot(ledgerId: "local-1")
-        WidgetDataStore.saveLocalSnapshot(localSnapshot, defaults: defaults)
-        XCTAssertNil(WidgetDataStore.loadSnapshot(defaults: defaults), "cloud active must not read the local domain")
-
-        WidgetDataStore.saveSnapshot(sampleSnapshot(ledgerId: cloud.id), defaults: defaults)
-        XCTAssertEqual(WidgetDataStore.loadSnapshot(defaults: defaults)?.ledgerId, cloud.id)
-
-        // The local domain keeps its row, but a mismatched id never renders.
-        WidgetDataStore.saveActiveLedger(ledger(id: "local-2", storage: .local, isDefault: true), defaults: defaults)
+        // Switch the active ledger: the leftover snapshot cannot render
+        // under the new ledger's name — the id guard keeps the widget
+        // honest until the next publish.
+        WidgetDataStore.saveActiveLedger(ledger(id: "local-2", isDefault: true), defaults: defaults)
         WidgetDataStore.saveActiveLedgerId("local-2", defaults: defaults)
         XCTAssertNil(WidgetDataStore.loadSnapshot(defaults: defaults), "stale local snapshot for another ledger id")
     }
 
-    /// After the upgrade path flips the active ledger to the new cloud
-    /// ledger, the leftover local-domain snapshot cannot render under the
-    /// new ledger's name — the id guard is what keeps the widget honest
-    /// until the next cloud publish overwrites the cloud key.
-    func testUpgradedLedgerSnapshotCannotResurface() {
-        let upgraded = ledger(id: "upgraded", storage: .cloud, isDefault: true)
-        WidgetDataStore.saveActiveLedger(upgraded, defaults: defaults)
-        WidgetDataStore.saveActiveLedgerId(upgraded.id, defaults: defaults)
-        WidgetDataStore.saveLocalSnapshot(sampleSnapshot(ledgerId: "upgraded"), defaults: defaults)
-        XCTAssertNil(WidgetDataStore.loadSnapshot(defaults: defaults))
-    }
-
     func testActiveLedgerRoundtripAndClear() {
         let ledger = QianlaiLedger(
-            id: "l1", ownerId: "u1", name: "现金账本", description: nil,
+            id: "l1", name: "现金账本", description: nil,
             currency: "CNY", status: "active", isDefault: true,
-            createdAt: Date(timeIntervalSince1970: 0), updatedAt: Date(timeIntervalSince1970: 0),
-            myRole: .owner, membersCount: 2, shared: true
+            createdAt: Date(timeIntervalSince1970: 0), updatedAt: Date(timeIntervalSince1970: 0)
         )
         WidgetDataStore.saveActiveLedgerId("l1", defaults: defaults)
         WidgetDataStore.saveActiveLedger(ledger, defaults: defaults)
@@ -128,7 +82,7 @@ final class WidgetDataStoreTests: XCTestCase {
         XCTAssertEqual(WidgetDataStore.loadScopedProject(defaults: defaults), project)
         WidgetDataStore.saveScopedProject(nil, defaults: defaults)
         XCTAssertNil(WidgetDataStore.loadScopedProject(defaults: defaults))
-        // Sign-out cleanup covers the scope mirror too.
+        // The full sweep covers the scope mirror too.
         WidgetDataStore.saveScopedProject(project, defaults: defaults)
         WidgetDataStore.clearAll(defaults: defaults)
         XCTAssertNil(WidgetDataStore.loadScopedProject(defaults: defaults))
@@ -156,58 +110,32 @@ final class WidgetDataStoreTests: XCTestCase {
         XCTAssertEqual(WidgetDataStore.loadProjectSnapshot(defaults: defaults), snapshot)
     }
 
-    private func makeLedger(
+    private func ledger(
         id: String,
-        isDefault: Bool,
-        status: String = "active",
-        role: LedgerRole
+        isDefault: Bool = false
     ) -> QianlaiLedger {
         QianlaiLedger(
-            id: id, ownerId: "owner-\(id)", name: id, description: nil,
-            currency: "CNY", status: status, isDefault: isDefault,
-            createdAt: Date(), updatedAt: Date(), myRole: role,
-            membersCount: 1, shared: true
+            id: id, name: id, description: nil,
+            currency: "CNY", status: "active", isDefault: isDefault,
+            createdAt: Date(), updatedAt: Date()
         )
-    }
-
-    /// A guest of someone else's ledger must never resolve into a widget
-    /// target — its name and stats are invisible to the invited member.
-    func testWidgetResolutionSkipsGuestLedgers() {
-        let ownerLedger = makeLedger(id: "family", isDefault: true, role: .guest)
-        let own = makeLedger(id: "own", isDefault: false, role: .owner)
-
-        // The default flag of the guest ledger must not win the fallback.
-        XCTAssertEqual(
-            WidgetDataStore.resolveWidgetLedger(from: [ownerLedger, own], storedId: nil)?.id,
-            "own"
-        )
-        // A stored id pointing at a guest ledger is treated as invalid.
-        XCTAssertEqual(
-            WidgetDataStore.resolveWidgetLedger(from: [ownerLedger, own], storedId: "family")?.id,
-            "own"
-        )
-        // A pure-guest user gets nothing — the widget shows its placeholder.
-        XCTAssertNil(WidgetDataStore.resolveWidgetLedger(from: [ownerLedger], storedId: nil))
     }
 
     func testResolvePrefersStoredThenDefaultThenFirstActive() {
         let archived = QianlaiLedger(
-            id: "archived", ownerId: "u1", name: "Archived", description: nil,
+            id: "archived", name: "Archived", description: nil,
             currency: "CNY", status: "archived", isDefault: false,
-            createdAt: Date(), updatedAt: Date(), myRole: .owner,
-            membersCount: 1, shared: false
+            createdAt: Date(), updatedAt: Date()
         )
         let plain = QianlaiLedger(
-            id: "plain", ownerId: "u1", name: "Plain", description: nil,
+            id: "plain", name: "Plain", description: nil,
             currency: "CNY", status: "active", isDefault: false,
-            createdAt: Date(), updatedAt: Date(), myRole: .owner,
-            membersCount: 1, shared: false
+            createdAt: Date(), updatedAt: Date()
         )
         let def = QianlaiLedger(
-            id: "default", ownerId: "u1", name: "Default", description: nil,
+            id: "default", name: "Default", description: nil,
             currency: "CNY", status: "active", isDefault: true,
-            createdAt: Date(), updatedAt: Date(), myRole: .owner,
-            membersCount: 1, shared: false
+            createdAt: Date(), updatedAt: Date()
         )
         let ledgers = [archived, plain, def]
 
@@ -232,7 +160,8 @@ final class WidgetDataStoreTests: XCTestCase {
         )
         // A stored id whose ledger archived elsewhere is treated as
         // invalid — a read-only ledger must not re-activate from the
-        // persisted id; the chain falls to the default active one.
+        // persisted id; the chain falls to the default active one. The
+        // widget-facing resolver shares the chain.
         XCTAssertEqual(
             WidgetDataStore.resolveActiveLedger(from: ledgers, storedId: "archived")?.id,
             "default"

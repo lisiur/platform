@@ -110,7 +110,7 @@ struct StatsTabPageView: View {
             windowModel.applyDefaultWindowOnce(in: store)
             syncScopeFilter()
             await store.load(ledgerId: id)
-            await memberStore.load(ledgerId: id, myUserId: nil)
+            await memberStore.load(ledgerId: id)
         }
         // The scope can change while this tab stays alive (the quick-entry
         // sheet's switcher) — follow it exactly like the journal does.
@@ -178,7 +178,7 @@ struct StatsTabPageView: View {
                 store: statsStore,
                 ledgerId: ledger.id,
                 currency: ledger.currency,
-                isReportingEnabled: !ledger.isGuest,
+                isReportingEnabled: true,
                 window: statsWindow,
                 filters: statsFilters,
                 expenseAction: { openDrill(JournalDrillDown(kind: .expense)) },
@@ -194,22 +194,17 @@ struct StatsTabPageView: View {
         .appBackgroundSink()
     }
 
-    /// The month view page's toolbar button — the journal's entry,
-    /// guest-gated the same way (the page's per-day amounts come from the
-    /// daily-summary report whose endpoint 403s guests).
-    @ViewBuilder
+    /// The month view page's toolbar button — the journal's entry.
     private var monthCalendarButton: some View {
-        if ledgerStore.activeLedger?.isGuest == false {
-            Button {
-                isShowingMonthCalendar = true
-            } label: {
-                Image(systemName: "calendar")
-            }
-            .accessibilityLabel(Text(L10n.string(
-                "dashboard.monthView",
-                defaultValue: "Month view"
-            )))
+        Button {
+            isShowingMonthCalendar = true
+        } label: {
+            Image(systemName: "calendar")
         }
+        .accessibilityLabel(Text(L10n.string(
+            "dashboard.monthView",
+            defaultValue: "Month view"
+        )))
     }
 
     // MARK: - Scope & filter upkeep (ledger-scope semantics, host-side)
@@ -224,7 +219,7 @@ struct StatsTabPageView: View {
 
     private var scopedProject: QianlaiProject? {
         guard let ledger = ledgerStore.activeLedger else { return nil }
-        return appProjectStore.scopedProject(in: ledger.id, isGuestLedger: ledger.isGuest)
+        return appProjectStore.scopedProject(in: ledger.id)
     }
 
     private func syncScopeFilter() {

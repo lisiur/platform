@@ -9,9 +9,9 @@ import Foundation
 
 /// Cross-process plumbing for the widget extension: the App Group suite
 /// both the app and the widget read/write, and the keychain access group
-/// that lets the widget read the session token the app stores.
+/// shared by both surfaces.
 nonisolated enum WidgetAppGroup {
-    static let suiteName = "group.top.hapaul.qianlai"
+    static let suiteName = "group.top.hapaul.qianlai.local"
 
     /// Keychain access group shared by the app and the widget. The team-id
     /// prefix must match DEVELOPMENT_TEAM in the project; entitlements carry
@@ -19,7 +19,7 @@ nonisolated enum WidgetAppGroup {
     /// iOS-style concept — macOS keychains have no access groups and don't
     /// host the widget, so other platforms store without one.
     #if os(iOS) || os(xrOS)
-    static let keychainAccessGroup: String? = "V45ATZDSXQ.top.hapaul.qianlai.shared"
+    static let keychainAccessGroup: String? = "V45ATZDSXQ.top.hapaul.qianlai.local.shared"
     #else
     static let keychainAccessGroup: String? = nil
     #endif
@@ -203,29 +203,23 @@ nonisolated struct WidgetProjectSnapshot: Codable, Hashable {
 /// Shared-suite persistence for the widget, in the `RecentCategoryStore`
 /// style: a stateless enum with injectable defaults so tests can use their
 /// own suite. The app mirrors the active-ledger choice and publishes
-/// dashboard snapshots here; the widget reads them and (when it fetches
-/// successfully) republishes the snapshot itself.
+/// dashboard snapshots here; the widget reads them.
 nonisolated enum WidgetDataStore {
-    /// The GUEST-FREE active-ledger id for the widget — the resolution of
-    /// `resolveWidgetLedger`, never a ledger the viewer only guests in.
-    /// Distinct from `appActiveLedgerIdKey`, which holds the app's raw
-    /// active-ledger context.
+    /// The widget-facing active-ledger id — the resolution of
+    /// `resolveWidgetLedger`. Distinct from `appActiveLedgerIdKey`, which
+    /// holds the app's raw active-ledger context.
     static let activeLedgerIdKey = "qianlai.activeLedgerId"
     /// JSON-encoded `QianlaiLedger` for the active ledger — lets the widget
-    /// resolve name/currency without a network round-trip.
+    /// resolve name/currency without any fetch.
     static let activeLedgerKey = "widget.activeLedger"
-    /// JSON-encoded `WidgetSnapshot`, the offline fallback.
-    static let snapshotKey = "widget.snapshot"
-    /// JSON-encoded `WidgetSnapshot` for a LOCAL active ledger — the
-    /// `local.` key domain (C9): cloud sign-out sweeps leave it untouched,
-    /// so the widget keeps rendering local figures signed out.
+    /// JSON-encoded `WidgetSnapshot` for the active ledger — the `local.`
+    /// key domain (C9), the only snapshot domain there is.
     static let localSnapshotKey = "local.widget.snapshot"
     /// JSON-encoded `WidgetProjectSnapshot`, the project-mode fallback.
     static let projectSnapshotKey = "widget.projectSnapshot"
-    /// The project claiming quick-entry/dashboard scope — the explicit
-    /// selection, or the auto-picked first project on guest ledgers. The
-    /// summary and quick-add widgets surface this scope's name (and, for
-    /// the summary, its totals); nil means ledger-wide.
+    /// The project claiming quick-entry/dashboard scope — an explicit
+    /// selection. The summary and quick-add widgets surface this scope's
+    /// name (and, for the summary, its totals); nil means ledger-wide.
     static let scopedProjectKey = "widget.scopedProject"
 
     static func loadActiveLedgerId(defaults: UserDefaults? = WidgetAppGroup.defaults) -> String? {
@@ -268,34 +262,22 @@ nonisolated enum WidgetDataStore {
         defaults?.set(data, forKey: scopedProjectKey)
     }
 
+    /// The active ledger's snapshot, read from the `local.` key domain —
+    /// the only domain there is. A snapshot for another ledger id never
+    /// surfaces under the active ledger's name (T4.1/AC4.3, pinned by
+    /// test).
     static func loadSnapshot(defaults: UserDefaults? = WidgetAppGroup.defaults) -> WidgetSnapshot? {
         guard let defaults else { return nil }
         let active = loadActiveLedger(defaults: defaults)
-        if active?.isLocal == true {
-            // A local active ledger reads the LOCAL key domain only — no
-            // fallthrough to the cloud key, or a stale cloud snapshot for
-            // a different ledger would resurface under this ledger's name
-            // after a switch (T4.1/AC4.3, pinned by test).
-            guard
-                let data = defaults.data(forKey: localSnapshotKey),
-                let snapshot = try? JSONDecoder().decode(WidgetSnapshot.self, from: data),
-                snapshot.ledgerId == active?.id
-            else { return nil }
-            return snapshot
-        }
         guard
-            let data = defaults.data(forKey: snapshotKey),
-            let snapshot = try? JSONDecoder().decode(WidgetSnapshot.self, from: data)
+            let data = defaults.data(forKey: localSnapshotKey),
+            let snapshot = try? JSONDecoder().decode(WidgetSnapshot.self, from: data),
+            snapshot.ledgerId == active?.id
         else { return nil }
         return snapshot
     }
 
-    static func saveSnapshot(_ snapshot: WidgetSnapshot, defaults: UserDefaults? = WidgetAppGroup.defaults) {
-        guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        defaults?.set(data, forKey: snapshotKey)
-    }
-
-    /// The local domain's writer — `WidgetSnapshotSync` routes local-ledger
+    /// The snapshot domain's writer — `WidgetSnapshotSync` routes
     /// dashboards here.
     static func saveLocalSnapshot(_ snapshot: WidgetSnapshot, defaults: UserDefaults? = WidgetAppGroup.defaults) {
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
@@ -315,30 +297,15 @@ nonisolated enum WidgetDataStore {
         defaults?.set(data, forKey: projectSnapshotKey)
     }
 
-    /// Sign-out cleanup: the widget has nothing to show without a session.
+    /// Full sweep of the mirrored keys (test seam; nothing in production
+    /// sweeps the widget mirror anymore).
     static func clearAll(defaults: UserDefaults? = WidgetAppGroup.defaults) {
         defaults?.removeObject(forKey: activeLedgerIdKey)
         defaults?.removeObject(forKey: activeLedgerKey)
-        defaults?.removeObject(forKey: snapshotKey)
+        defaults?.removeObject(forKey: localSnapshotKey)
         defaults?.removeObject(forKey: scopedProjectKey)
         defaults?.removeObject(forKey: projectSnapshotKey)
         defaults?.removeObject(forKey: appActiveLedgerIdKey)
-        defaults?.removeObject(forKey: appActiveLedgerIsGuestKey)
-    }
-
-    /// The cloud-scoped sign-out sweep (C9/AC9.2): a local-ledger context
-    /// survives logout — the mirror and its local-domain snapshot stay;
-    /// only the cloud-owned keys (cloud snapshot, project scopes) drop.
-    /// Every other state is today's full sweep: the keys hold cloud-ledger
-    /// data and the widget has nothing to show without a session.
-    static func clearCloudScoped(defaults: UserDefaults? = WidgetAppGroup.defaults) {
-        if let active = loadActiveLedger(defaults: defaults), active.isLocal {
-            defaults?.removeObject(forKey: snapshotKey)
-            defaults?.removeObject(forKey: scopedProjectKey)
-            defaults?.removeObject(forKey: projectSnapshotKey)
-            return
-        }
-        clearAll(defaults: defaults)
     }
 
     /// The active-ledger fallback chain shared with `LedgerStore.activeLedger`:
@@ -352,17 +319,16 @@ nonisolated enum WidgetDataStore {
         resolveFallbackChain(candidates: ledgers, storedId: storedId)
     }
 
-    /// The widget-facing variant of `resolveActiveLedger`: ledgers where the
-    /// viewer is only a guest are skipped everywhere — a guest can see
-    /// neither the owner's ledger name nor any statistic, so the widget must
-    /// never resolve to one. Their data surfaces through the scoped-project
-    /// mirror instead. A stored id pointing at a guest or archived ledger is
-    /// treated as invalid and falls through the chain.
+    /// The widget-facing variant of `resolveActiveLedger` — same chain
+    /// today (the install identity owns every ledger), kept as a named
+    /// surface so call sites read the widget intent. A stored id pointing
+    /// at an archived ledger is treated as invalid and falls through the
+    /// chain.
     static func resolveWidgetLedger(
         from ledgers: [QianlaiLedger],
         storedId: String?
     ) -> QianlaiLedger? {
-        resolveFallbackChain(candidates: ledgers.filter { !$0.isGuest }, storedId: storedId)
+        resolveFallbackChain(candidates: ledgers, storedId: storedId)
     }
 
     /// The chain both resolvers share: the stored choice when still valid —
@@ -379,23 +345,16 @@ nonisolated enum WidgetDataStore {
             ?? candidates.first
     }
 
-    /// Keys describing the APP's raw active-ledger context. Only the app
-    /// process writes them; both suites' consumers read the shared one (the
-    /// widget's standard defaults are empty) — the scoped-project mirror
-    /// needs the raw active ledger, including guest ledgers, while
-    /// `widget.activeLedger` above holds the guest-free resolution. This key
-    /// must stay distinct from `activeLedgerIdKey`: both live in the shared
-    /// suite, and the raw write would clobber the guest-free one.
+    /// The APP's raw active-ledger context key. Only the app process
+    /// writes it; both suites' consumers read the shared one (the widget's
+    /// standard defaults are empty) — the scoped-project mirror needs the
+    /// raw active ledger while `widget.activeLedger` above holds the
+    /// widget-facing resolution. This key must stay distinct from
+    /// `activeLedgerIdKey`: both live in the shared suite, and the raw
+    /// write would clobber the widget-facing one.
     static let appActiveLedgerIdKey = "widget.appActiveLedgerId"
-    static let appActiveLedgerIsGuestKey = "widget.appActiveLedgerIsGuest"
 
     static func loadAppActiveLedgerId(defaults: UserDefaults? = WidgetAppGroup.defaults) -> String? {
         defaults?.string(forKey: appActiveLedgerIdKey)
-    }
-
-    /// Read from the shared suite: the app writes the flag there, and the
-    /// widget process (whose standard defaults are empty) needs it too.
-    static func loadAppActiveLedgerIsGuest(defaults: UserDefaults? = WidgetAppGroup.defaults) -> Bool {
-        defaults?.bool(forKey: appActiveLedgerIsGuestKey) ?? false
     }
 }

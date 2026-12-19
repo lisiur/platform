@@ -4,7 +4,7 @@
 //
 //  Exercises the snapshot cache's envelope rules (schema drift and
 //  corrupted data read as a miss), the per-namespace LRU eviction, and
-//  the sign-out sweep — plus the JournalStore snapshot-key signature:
+//  the full sweep — plus the JournalStore snapshot-key signature:
 //  same filters, same key; any filter movement, new key.
 //
 

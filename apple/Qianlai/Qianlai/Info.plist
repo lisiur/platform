@@ -10,10 +10,10 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>top.hapaul.qianlai</string>
+			<string>top.hapaul.qianlai.local</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>qianlai</string>
+				<string>qianlailocal</string>
 			</array>
 		</dict>
 	</array>

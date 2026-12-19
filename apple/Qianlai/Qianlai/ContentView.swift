@@ -11,7 +11,6 @@ enum AppTab: String, Hashable, Codable {
     case dashboard
     case journal
     case stats
-    case members
     case assets
     case projects
     case reports
@@ -23,7 +22,7 @@ enum AppTab: String, Hashable, Codable {
     /// The tab slots the user may show/hide and reorder. Dashboard is
     /// pinned first and profile pinned last, so they are deliberately
     /// absent — a stored arrangement can never move or hide them.
-    static let configurableCases: [AppTab] = [.journal, .stats, .members, .assets, .projects, .reports]
+    static let configurableCases: [AppTab] = [.journal, .stats, .assets, .projects, .reports]
 
     var isConfigurable: Bool {
         Self.configurableCases.contains(self)
@@ -48,12 +47,6 @@ enum AppTab: String, Hashable, Codable {
                 "tab.stats",
                 defaultValue: "Stats",
                 comment: "Bottom tab: windowed stats and charts (Chinese 统计)"
-            )
-        case .members:
-            LocalizedStringResource(
-                "tab.members",
-                defaultValue: "Members",
-                comment: "Bottom tab: active ledger members (Chinese 成员)"
             )
         case .assets:
             LocalizedStringResource(
@@ -93,7 +86,6 @@ enum AppTab: String, Hashable, Codable {
         case .dashboard: "text.book.closed"
         case .journal: "list.bullet.rectangle"
         case .stats: "chart.bar.fill"
-        case .members: "person.2"
         case .assets: "creditcard"
         case .projects: "folder"
         case .reports: "chart.pie"
@@ -105,7 +97,6 @@ enum AppTab: String, Hashable, Codable {
 
 struct ContentView: View {
     @Environment(LedgerStore.self) private var ledgerStore
-    @Environment(AuthManager.self) private var authManager
     @Environment(ProjectStore.self) private var projectStore
     @Environment(PreferenceStore.self) private var preferenceStore
     @Environment(PrivacySettings.self) private var privacySettings
@@ -125,25 +116,15 @@ struct ContentView: View {
     /// The project currently claiming scope on the active ledger, if any.
     private var scopedProject: QianlaiProject? {
         guard let ledger = ledgerStore.activeLedger else { return nil }
-        return projectStore.scopedProject(in: ledger.id, isGuestLedger: ledger.isGuest)
+        return projectStore.scopedProject(in: ledger.id)
     }
 
     /// The rendered tab list: dashboard pinned first, profile pinned last,
-    /// the configurable middle from the user's saved arrangement. Guest
-    /// ledgers and project scopes render the fixed four instead — the
-    /// arrangement never applies there. The add pill is appended by each
-    /// platform's tab bar. The members tab rides the C7 capability gate:
-    /// signed out (or otherwise member-less contexts) never see it.
+    /// the configurable middle from the user's saved arrangement. Project
+    /// scopes render the fixed three instead — the arrangement never
+    /// applies there. The add pill is appended by each platform's tab bar.
     private var visibleTabs: [AppTab] {
-        let capabilities = LedgerCapabilityGate.capabilities(
-            isLoggedIn: authManager.isLoggedIn,
-            ledger: ledgerStore.activeLedger
-        )
-        return preferenceStore.visibleTabs(
-            isGuest: ledgerStore.activeLedger?.isGuest ?? false,
-            isProjectScoped: scopedProject != nil,
-            canManageMembers: capabilities.canManageMembers
-        )
+        preferenceStore.visibleTabs(isProjectScoped: scopedProject != nil)
     }
 
     var body: some View {
@@ -156,7 +137,7 @@ struct ContentView: View {
                 AppTabBar(
                     selection: tabSelection,
                     tabs: visibleTabs + [.quickAdd],
-                    pillLongPress: { tryPresentRecognition() }
+                    pillLongPress: { tryPresentQuickAdd() }
                 )
             }
             #else
@@ -208,27 +189,23 @@ struct ContentView: View {
         }
         .fullScreenCover(isPresented: $isQuickAddPresented) {
             NavigationStack {
-                QuickEntryView(binding: quickAddBinding)
+                QuickEntryView(binding: nil)
             }
             .interactiveDismissDisabled()
         }
-        .aiBookkeepingCover(
-            isPresented: $isRecognitionPresented,
-            seed: $recognitionResult
-        )
         #if os(iOS)
         .onAppear {
             quickAddTabBarProxy.pillTapped = { tryPresentQuickAdd() }
-            quickAddTabBarProxy.pillLongPressed = { tryPresentRecognition() }
+            quickAddTabBarProxy.pillLongPressed = { tryPresentQuickAdd() }
         }
         #endif
         .onOpenURL { url in
-            // Widget deep links: qianlai://quick-entry opens the quick-entry
-            // sheet (a bound widget's link carries its target as query
-            // items), qianlai://dashboard lands on the dashboard tab.
+            // Widget deep links: qianlailocal://quick-entry opens the
+            // quick-entry sheet, qianlailocal://dashboard lands on the
+            // dashboard tab.
             switch url.host {
             case "quick-entry":
-                tryPresentQuickAdd(preset: QuickEntryPreset(url: url))
+                tryPresentQuickAdd()
             case "dashboard":
                 tab = .dashboard
             default:
@@ -252,28 +229,12 @@ struct ContentView: View {
 
     @State private var tab: AppTab = .dashboard
     @State private var isQuickAddPresented = false
-    /// The pill's long-press destination — the screenshot-recognition
-    /// ("视图记账") cover, whose only entry this pill now is (the Journal
-    /// toolbar button was retired when the gesture shipped).
-    @State private var isRecognitionPresented = false
-    /// The recognition produced inside the recognition cover: non-nil swaps
-    /// that cover's content to the seeded quick entry (the result surface IS
-    /// the quick entry). One cover hosts both phases — no dismiss-then-present
-    /// chain, which raced the quick entry's seed and presented it plain.
-    /// Cleared when the cover finally dismisses. Carries the recognized
-    /// screenshot's receipt bytes beside the structured result — the entry
-    /// seeds with the screenshot attached.
-    @State private var recognitionResult: RecognizedScreenshot?
     /// The UIKit-level tap/long-press interception for the pill (see
     /// QuickAddTabBarProxy). The proxy object must live as long as the
     /// screen — the tab bar controller holds it as its delegate.
     #if os(iOS)
     @State private var quickAddTabBarProxy = QuickAddTabBarProxy()
     #endif
-    /// The bound widget's target when the sheet was opened from its deep
-    /// link; nil keeps the sheet on the active-ledger defaults. The bound
-    /// sheet records against its own ledger — the global scope is untouched.
-    @State private var quickAddBinding: QuickEntryBinding?
     /// Set when the quick-add pill is used without a postable ledger;
     /// drives the denial alert and clears on dismiss.
     @State private var entryDeniedReason: String?
@@ -324,30 +285,19 @@ struct ContentView: View {
 
     /// Presents the quick-entry sheet when the active ledger allows posting;
     /// otherwise surfaces the denial alert. Shared by the add tab's tap
-    /// interception and the widget's `qianlai://quick-entry` deep link. A
-    /// bound widget's link resolves to its own ledger and the sheet records
-    /// against it without touching the global scope. A widget tap is
-    /// usually a cold launch, and the deep link is delivered the moment
-    /// this view mounts — before the app-level ledger fetch settles — so
-    /// an empty `activeLedger` there means "no data yet", not "no
-    /// ledgers". Both paths therefore run the load and re-resolve before
-    /// denying: a bound target that still can't be found (deleted)
-    /// degrades to a plain quick add, and the plain path below only
-    /// surfaces a denial once a load has actually settled.
-    private func tryPresentQuickAdd(preset: QuickEntryPreset? = nil) {
-        if let preset {
-            resolveBoundQuickAdd(preset)
-            return
-        }
-        // Plain presentations must never inherit a previous bound target.
-        quickAddBinding = nil
+    /// interception and the widget's `qianlailocal://quick-entry` deep link.
+    /// A widget tap is usually a cold launch, and the deep link is delivered
+    /// the moment this view mounts — before the app-level ledger load
+    /// settles — so an empty `activeLedger` there means "no data yet", not
+    /// "no ledgers": the load runs and the path re-enters before denying.
+    private func tryPresentQuickAdd() {
         if ledgerStore.activeLedger != nil, ledgerStore.canPost {
             isQuickAddPresented = true
             return
         }
-        // The not-yet-loaded empty list is "no data yet", not "no ledgers"
-        // (see above): a cold-launch link beats the startup fetch. Load and
-        // re-enter — only the settled pass below may deny.
+        // The not-yet-loaded empty list is "no data yet", not "no ledgers":
+        // a cold-launch link beats the startup fetch. Load and re-enter —
+        // only the settled pass below may deny.
         guard ledgerStore.hasLoaded else {
             Task { @MainActor in
                 await ledgerStore.load()
@@ -360,74 +310,6 @@ struct ContentView: View {
         } else {
             entryDeniedReason = L10n.string("quick.cannotPost", defaultValue: "You can't add entries in this ledger")
         }
-    }
-
-    /// Presents the screenshot-recognition ("视图记账") cover when the
-    /// active ledger allows it: full-role ledgers with posting rights
-    /// only — guests are project-pinned expense loggers the recognition
-    /// prefill doesn't cover, and viewers can't post (the gate the
-    /// retired Journal toolbar button applied). The C7 gate adds the
-    /// session + storage rules: signed out, or a local ledger (whose
-    /// recognition endpoint is server-side by construction), the AI
-    /// surface is absent and the long press falls back to the plain
-    /// quick-add flow — a long press never dead-ends.
-    private func tryPresentRecognition() {
-        let capabilities = LedgerCapabilityGate.capabilities(
-            isLoggedIn: authManager.isLoggedIn,
-            ledger: ledgerStore.activeLedger
-        )
-        if capabilities.canRecognize {
-            isRecognitionPresented = true
-            return
-        }
-        tryPresentQuickAdd()
-    }
-
-    private func presentQuickAdd(_ binding: QuickEntryBinding) {
-        quickAddBinding = binding
-        isQuickAddPresented = true
-    }
-
-    /// Presents the bound widget's sheet against its target ledger. The
-    /// target must be an ACTIVE ledger — an archived one refuses every
-    /// write server-side, and falling through to the plain path would
-    /// silently record into a different ledger than the tile names. A
-    /// cold launch delivers the link before the ledger fetch settles, so
-    /// a miss runs the load once and re-resolves; a target that still
-    /// doesn't exist (deleted) degrades to a plain quick add.
-    private func resolveBoundQuickAdd(_ preset: QuickEntryPreset) {
-        if let ledger = boundTargetLedger(preset) {
-            presentOrDenyBound(ledger, preset)
-            return
-        }
-        Task { @MainActor in
-            await ledgerStore.load()
-            guard let ledger = boundTargetLedger(preset) else {
-                tryPresentQuickAdd()
-                return
-            }
-            presentOrDenyBound(ledger, preset)
-        }
-    }
-
-    private func boundTargetLedger(_ preset: QuickEntryPreset) -> QianlaiLedger? {
-        ledgerStore.ledgers.first { $0.id == preset.ledgerId }
-    }
-
-    private func presentOrDenyBound(_ ledger: QianlaiLedger, _ preset: QuickEntryPreset) {
-        guard ledger.isActive else {
-            entryDeniedReason = L10n.string(
-                "quick.cannotPost",
-                defaultValue: "You can't add entries in this ledger"
-            )
-            return
-        }
-        presentQuickAdd(QuickEntryBinding(
-            ledger: ledger,
-            projectId: preset.projectId,
-            categoryId: preset.categoryId,
-            kind: preset.kind
-        ))
     }
 
     /// 隐藏金额's remount verdict for a tab's content: the mask lives
@@ -456,7 +338,6 @@ struct ContentView: View {
         case .dashboard: DashboardView().environment(dashboardEntryStore)
         case .journal: JournalView()
         case .stats: StatsTabPageView()
-        case .members: MembersTabPageView().appBackgroundSink()
         case .assets: RealAccountsView()
         case .projects: ProjectsView()
         case .reports: ReportsView()
@@ -492,22 +373,14 @@ private struct ToastHostModifier: ViewModifier {
 }
 
 
-/// Tab-embedded title chrome: members renders a bare page whose title is
-/// supplied here (the tab's empty state mounts no view that sets one),
-/// while the dashboard, journal, stats, profile, and the
-/// assets/projects/reports pages set their own large titles internally —
-/// those get no extra chrome.
+/// Tab-embedded title chrome: the dashboard, journal, stats, profile, and
+/// the assets/projects/reports pages set their own large titles
+/// internally — they get no extra chrome here.
 private struct AppTabTitleChrome: ViewModifier {
     let tab: AppTab
 
     func body(content: Content) -> some View {
-        switch tab {
-        case .members:
-            content
-                .navigationTitle(Text(tab.label))
-        case .dashboard, .journal, .stats, .assets, .projects, .reports, .profile, .quickAdd:
-            content
-        }
+        content
     }
 }
 

@@ -13,6 +13,5 @@ struct QianlaiWidgetBundle: WidgetBundle {
     var body: some Widget {
         SummaryWidget()
         QuickAddWidget()
-        BoundQuickAddWidget()
     }
 }

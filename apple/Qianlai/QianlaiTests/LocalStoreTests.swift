@@ -88,10 +88,9 @@ final class LocalStoreTests: XCTestCase {
             seedStarterAccounts: true,
             ownerId: ownerId
         )
-        XCTAssertEqual(created.storage, .local, "C1: local creations carry storage .local")
-        XCTAssertEqual(created.myRole, .owner, "C1: local ledgers are always owner")
-        XCTAssertEqual(created.membersCount, 1, "C1: local ledgers have exactly one member")
-        XCTAssertFalse(created.shared, "C1: local ledgers never share")
+        XCTAssertEqual(created.name, "个人账本", "C1: local creations round-trip the name")
+        XCTAssertTrue(created.isActive, "C1: local creations start active (single-user canPost)")
+        XCTAssertTrue(created.canPost, "C1: single-user semantics allow posting on active ledgers")
         XCTAssertEqual(created.currency, "CNY")
 
         // List resolves it; the registry sees the id.
@@ -198,40 +197,21 @@ final class LocalStoreTests: XCTestCase {
         }
     }
 
-    // MARK: - C1 decode fallback
+    // MARK: - Decode tolerance (local-only trim)
 
-    func testLedgerDecodeDefaultsToCloudWhenStorageMissing() throws {
+    func testLedgerDecodeIgnoresUnknownKeys() throws {
+        // A payload written before the local-only trim carries owner/role/
+        // member facts and a storage tag; the decoder must ignore the
+        // unknown keys, never drop the row.
         let json = """
-        {"id":"l1","ownerId":"u1","name":"云账本","description":null,"currency":"CNY",
+        {"id":"l1","ownerId":"u1","name":"本地","description":null,"currency":"CNY",
          "status":"active","isDefault":false,"createdAt":0,"updatedAt":0,
-         "myRole":"owner","membersCount":1,"shared":false}
+         "myRole":"owner","membersCount":1,"shared":false,"storage":"local"}
         """
         let ledger = try JSONDecoder().decode(QianlaiLedger.self, from: Data(json.utf8))
-        XCTAssertEqual(ledger.storage, .cloud, "C1: pre-field payloads decode as cloud")
-        XCTAssertFalse(ledger.isLocal)
-    }
-
-    func testLedgerDecodeFallsBackToCloudOnMalformedStorage() throws {
-        let json = """
-        {"id":"l1","ownerId":"u1","name":"账本","currency":"CNY","status":"active",
-         "isDefault":false,"createdAt":0,"updatedAt":0,"myRole":"owner",
-         "membersCount":1,"shared":false,"storage":"floppy"}
-        """
-        let ledger = try JSONDecoder().decode(QianlaiLedger.self, from: Data(json.utf8))
-        XCTAssertEqual(ledger.storage, .cloud, "C1: malformed storage values degrade to cloud")
-    }
-
-    func testLedgerStorageRoundTripEncodesRawValue() throws {
-        let ledger = QianlaiLedger(
-            id: "l1", ownerId: "u1", name: "本地", description: nil, currency: "CNY",
-            status: "active", isDefault: false, createdAt: Date(), updatedAt: Date(),
-            myRole: .owner, membersCount: 1, shared: false, storage: .local
-        )
-        let data = try JSONEncoder().encode(ledger)
-        let decoded = try JSONDecoder().decode(QianlaiLedger.self, from: data)
-        XCTAssertEqual(decoded, ledger)
-        XCTAssertTrue(String(data: data, encoding: .utf8)?.contains("\"storage\":\"local\"") ?? false,
-                      "storage encodes as its rawValue string")
+        XCTAssertEqual(ledger.id, "l1")
+        XCTAssertEqual(ledger.name, "本地")
+        XCTAssertTrue(ledger.canPost)
     }
 
     // MARK: - Timestamps

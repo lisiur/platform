@@ -65,25 +65,29 @@ final class QianlaiModelsTests: XCTestCase {
         super.tearDown()
     }
 
-    // MARK: - Roles
+    // MARK: - Ledger (single-user semantics)
 
-    func testRoleRanking() {
-        XCTAssertTrue(LedgerPolicy.atLeast(.owner, .owner))
-        XCTAssertTrue(LedgerPolicy.atLeast(.owner, .editor))
-        XCTAssertTrue(LedgerPolicy.atLeast(.editor, .editor))
-        XCTAssertFalse(LedgerPolicy.atLeast(.editor, .owner))
-        XCTAssertFalse(LedgerPolicy.atLeast(.viewer, .editor))
-        XCTAssertTrue(LedgerPolicy.atLeast(.viewer, .viewer))
-    }
-
-    func testLedgerPermissions() {
-        var ledger = makeLedger(role: .editor, status: "active")
+    func testLedgerPostingFollowsActiveStatus() {
+        var ledger = makeLedger(status: "active")
         XCTAssertTrue(ledger.canPost)
         ledger.status = "archived"
         XCTAssertFalse(ledger.canPost)
-        ledger.status = "active"
-        ledger.myRole = .viewer
-        XCTAssertFalse(ledger.canPost)
+    }
+
+    func testLedgerDecodeIgnoresUnknownCloudKeys() throws {
+        // A payload written before the local-only trim (owner/role/member
+        // facts, the storage tag) decodes with those keys ignored — the
+        // field-deletion contract (no misjudged-drop path for old caches).
+        let json = """
+        {"id":"l1","name":"Family","description":null,"currency":"CNY","status":"active",
+         "isDefault":true,"createdAt":0,"updatedAt":0,
+         "ownerId":"u1","myRole":"viewer","membersCount":4,"shared":true,"storage":"cloud"}
+        """
+        let decoded = try JSONDecoder().decode(QianlaiLedger.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.id, "l1")
+        XCTAssertEqual(decoded.name, "Family")
+        XCTAssertEqual(decoded.status, "active")
+        XCTAssertTrue(decoded.canPost)
     }
 
     // MARK: - Account tree & flags
@@ -160,141 +164,6 @@ final class QianlaiModelsTests: XCTestCase {
         XCTAssertTrue(draft.isValid)
     }
 
-    func testQuickEntryBuildsBalancedLines() {
-        var draft = QuickEntryDraft()
-        draft.kind = .expense
-        draft.amount = 42.5
-        draft.debitAccountId = "food"
-        draft.creditAccountId = nil
-        draft.memo = "  lunch  "
-        draft.participants = ["m2", "m1"]
-
-        let body = draft.body
-        XCTAssertEqual(body.lines.count, 2)
-        XCTAssertEqual(body.lines[0].accountId, "food")
-        XCTAssertEqual(body.lines[0].debit, 42.5)
-        XCTAssertEqual(body.lines[0].credit, 0)
-        XCTAssertNil(body.lines[1].accountId)
-        XCTAssertEqual(body.lines[1].credit, 42.5)
-        XCTAssertEqual(body.memo, "lunch")
-        XCTAssertEqual(body.participantUserIds, ["m1", "m2"])
-    }
-
-    func testQuickEntryOmitsEmptyMemoAndParticipants() {
-        var draft = QuickEntryDraft()
-        draft.kind = .income
-        draft.amount = 1
-        draft.creditAccountId = "salary"
-        let body = draft.body
-        XCTAssertNil(body.memo)
-        XCTAssertNil(body.participantUserIds)
-    }
-
-    func testQuickEntryCountsInLedgerSendsExplicitValue() throws {
-        var draft = QuickEntryDraft()
-        draft.kind = .expense
-        draft.amount = 10
-        draft.debitAccountId = "food"
-
-        // The flag is always sent explicitly: on create `true` matches the
-        // server default, and on update an explicit `true` is the only way
-        // to re-include an entry that was previously opted out (omitted
-        // keys keep the stored value).
-        let counting = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(draft.body)
-        ) as! [String: Any]
-        XCTAssertEqual(counting["countsInLedger"] as! Bool, true)
-
-        draft.countsInLedger = false
-        let excluded = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(draft.body)
-        ) as! [String: Any]
-        XCTAssertEqual(excluded["countsInLedger"] as! Bool, false)
-    }
-
-    func testQuickEntryLocationPayloadSemantics() throws {
-        var draft = QuickEntryDraft()
-        draft.kind = .expense
-        draft.amount = 10
-        draft.debitAccountId = "food"
-
-        // No location: the key is omitted entirely (keep-on-edit semantics
-        // server-side; on create it means "no place").
-        let untouched = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(draft.body)
-        ) as! [String: Any]
-        XCTAssertFalse(untouched.keys.contains("location"))
-
-        // Captured place: encoded as an object with the client-resolved
-        // fields.
-        draft.location = EntryLocationBody(
-            address: "1 Zhongguancun St",
-            addressName: "Starbucks",
-            latitude: 39.983425,
-            longitude: 116.322083
-        )
-        let captured = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(draft.body)
-        ) as! [String: Any]
-        let capturedLocation = captured["location"] as! [String: Any]
-        XCTAssertEqual(capturedLocation["addressName"] as? String, "Starbucks")
-        XCTAssertEqual(capturedLocation["address"] as? String, "1 Zhongguancun St")
-        XCTAssertEqual(capturedLocation["latitude"] as? Double, 39.983425)
-        XCTAssertEqual(capturedLocation["longitude"] as? Double, 116.322083)
-
-        // Cleared on an edit: an explicit null, not omission — omission
-        // would keep the stored place.
-        draft.location = nil
-        draft.isLocationCleared = true
-        let cleared = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(draft.body)
-        ) as! [String: Any]
-        XCTAssertTrue(cleared["location"] is NSNull)
-    }
-
-    func testQuickEntryMerchantPayloadSemantics() throws {
-        var draft = QuickEntryDraft()
-        draft.kind = .expense
-        draft.amount = 10
-        draft.debitAccountId = "food"
-
-        // Blank merchant: an explicit null, not omission — the field is
-        // always surfaced and an edit seeds the stored value, so empty can
-        // only mean "no merchant" (omission would keep the stored one).
-        let blank = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(draft.body)
-        ) as! [String: Any]
-        XCTAssertTrue(blank["merchant"] is NSNull)
-
-        // A typed merchant trims and encodes as a plain string.
-        draft.merchant = "  星巴克 "
-        let typed = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(draft.body)
-        ) as! [String: Any]
-        XCTAssertEqual(typed["merchant"] as? String, "星巴克")
-    }
-
-    func testQuickEntrySendsPaidByUserAndOmitsWhenNil() throws {
-        var draft = QuickEntryDraft()
-        draft.kind = .expense
-        draft.amount = 10
-        draft.debitAccountId = "food"
-
-        // nil omits the key: the server defaults the payer to the recorder
-        // on create and keeps the stored payer on edit.
-        let omitted = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(draft.body)
-        ) as! [String: Any]
-        XCTAssertFalse(omitted.keys.contains("paidByUserId"))
-
-        // A teammate fronted the money: the id is sent explicitly.
-        draft.paidByUserId = "user-john"
-        let explicit = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(draft.body)
-        ) as! [String: Any]
-        XCTAssertEqual(explicit["paidByUserId"] as? String, "user-john")
-    }
-
     func testViewerShareChargesUntaggedEntriesToThePayer() {
         // The recorder bears nothing when someone else fronted the money;
         // the payer bears the untagged entry in full — mirroring the
@@ -323,28 +192,12 @@ final class QianlaiModelsTests: XCTestCase {
         XCTAssertEqual(decoded.memberSharesCents, 1500)
     }
 
-    func testExcludedFromBudgetFlowsIntoTheEntryBody() throws {
-        // The toggle always rides the create/update body explicitly (same
-        // as countsInLedger): the form surfaces it on every expense edit,
-        // so the draft's value is the resolved final result. Keep-on-omit
-        // only serves clients that don't know the field.
-        var draft = QuickEntryDraft()
-        draft.kind = .expense
-        draft.amount = 10
-        draft.debitAccountId = "food"
-        let counted = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(draft.body)
-        ) as! [String: Any]
-        XCTAssertEqual(counted["excludedFromBudget"] as? Bool, false)
-
-        draft.excludedFromBudget = true
-        let excluded = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(draft.body)
-        ) as! [String: Any]
-        XCTAssertEqual(excluded["excludedFromBudget"] as? Bool, true)
-
-        // And the entry model decodes the flag back off the wire.
+    func testExcludedFromBudgetRoundTripsThroughTheEntry() throws {
+        // The entry model decodes the flag off the wire; the draft's
+        // default resolution lands as the resolved final result.
         var entry = makeEntry(paidById: nil, participants: [])
+        XCTAssertFalse(entry.excludedFromBudget)
+
         entry.excludedFromBudget = true
         let data = try JSONEncoder().encode(entry)
         let decoded = try JSONDecoder().decode(JournalEntry.self, from: data)
@@ -435,70 +288,9 @@ final class QianlaiModelsTests: XCTestCase {
 
     // MARK: - Manual encodable bodies
 
-    func testUpdateAccountBodyEncodesLinkSemantics() throws {
-        // Untouched link (not sent) — key omitted.
-        let untouched = UpdateAccountBody(
-            name: "Wallet", icon: nil, meta: nil, status: nil,
-            realAccountId: nil, linkRealAccount: false
-        )
-        let json = try String(data: JSONEncoder().encode(untouched), encoding: .utf8)!
-        XCTAssertFalse(json.contains("realAccountId"))
-
-        // Explicit unlink — key present with null.
-        let unlink = UpdateAccountBody(
-            name: nil, icon: nil, meta: nil, status: nil,
-            realAccountId: nil, linkRealAccount: true
-        )
-        let unlinkJSON = try JSONEncoder().encode(unlink)
-        let unlinkObject = try JSONSerialization.jsonObject(with: unlinkJSON) as! [String: Any]
-        XCTAssertTrue(unlinkObject["realAccountId"] is NSNull)
-    }
-
-    func testUpdateAccountBodyEncodesIconSemantics() throws {
-        // Untouched icon — key omitted (archiveToggle path).
-        let untouched = UpdateAccountBody(
-            name: nil, icon: nil, meta: nil, status: nil,
-            realAccountId: nil, linkRealAccount: false
-        )
-        let json = try String(data: JSONEncoder().encode(untouched), encoding: .utf8)!
-        XCTAssertFalse(json.contains("icon"))
-
-        // Kept icon — round-trips as-is (the form always sends one).
-        let kept = UpdateAccountBody(
-            name: nil, icon: "💳", meta: nil, status: nil,
-            realAccountId: nil, linkRealAccount: false
-        )
-        let keptObject = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(kept)
-        ) as! [String: Any]
-        XCTAssertEqual(keptObject["icon"] as? String, "💳")
-    }
-
-    func testUpdateLedgerBodyEncodesDescriptionClear() throws {
-        let clear = UpdateLedgerBody(
-            name: nil, description: nil, clearDescription: true,
-            currency: nil, status: "archived"
-        )
-        let object = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(clear)
-        ) as! [String: Any]
-        XCTAssertTrue(object["description"] is NSNull)
-        XCTAssertEqual(object["status"] as? String, "archived")
-
-        let keep = UpdateLedgerBody(
-            name: "New", description: nil, clearDescription: false,
-            currency: nil, status: nil
-        )
-        let keepObject = try JSONSerialization.jsonObject(
-            with: JSONEncoder().encode(keep)
-        ) as! [String: Any]
-        XCTAssertNil(keepObject["description"])
-        XCTAssertEqual(keepObject["name"] as? String, "New")
-    }
-
-    /// The server schema requires the `parentId` key on every reorder item
+    /// The reorder item requires the `parentId` key on every item
     /// (root accounts send explicit null); a synthesized encodeIfPresent
-    /// omission fails validation with a 400.
+    /// omission would break the contract.
     func testReorderAccountItemEncodesRootParentAsNull() throws {
         let body = ReorderAccountsBody(items: [
             ReorderAccountItem(id: "root", parentId: nil, sortOrder: 0),
@@ -583,20 +375,16 @@ final class QianlaiModelsTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func makeLedger(role: LedgerRole, status: String) -> QianlaiLedger {
+    private func makeLedger(status: String) -> QianlaiLedger {
         QianlaiLedger(
             id: "l1",
-            ownerId: "u1",
             name: "Family",
             description: nil,
             currency: "CNY",
             status: status,
             isDefault: true,
             createdAt: Date(timeIntervalSince1970: 0),
-            updatedAt: Date(timeIntervalSince1970: 0),
-            myRole: role,
-            membersCount: 1,
-            shared: false
+            updatedAt: Date(timeIntervalSince1970: 0)
         )
     }
 

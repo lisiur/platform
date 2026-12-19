@@ -224,7 +224,7 @@ struct SyncDiagnosticsView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(L10n.string(
                     "sync.diagnostics.guide.body",
-                    defaultValue: "从 Xcode 运行时看控制台，或 macOS 的「控制台」App 按子系统 top.hapaul.qianlai 过滤；所有同步行为都打在 [cloudsync] 前缀下。反馈问题时把两侧从启动到记账的完整日志贴回。"
+                    defaultValue: "从 Xcode 运行时看控制台，或 macOS 的「控制台」App 按子系统 top.hapaul.qianlai.local 过滤；所有同步行为都打在 [cloudsync] 前缀下。反馈问题时把两侧从启动到记账的完整日志贴回。"
                 ))
                 .font(.footnote)
                 .foregroundStyle(.secondary)

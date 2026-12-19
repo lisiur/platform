@@ -175,7 +175,7 @@ struct ReceiptPhotosPicker<Label: View>: View {
 /// downsample to at most 1600px on the longest side and re-encode as JPEG
 /// q0.8, clear enough to read a receipt, small enough to sit far under the
 /// 5MB upload cap. ImageIO keeps this identical on iOS and macOS (the same
-/// pipeline `ProfileStore.avatarJPEG` uses, sized for receipts). Sits
+/// pipeline for entry receipts, sized for receipts). Sits
 /// outside the generic picker so callers without a Label — the recognition
 /// handoff — can reach it.
 enum ReceiptImage {

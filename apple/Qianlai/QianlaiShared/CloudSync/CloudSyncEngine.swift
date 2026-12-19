@@ -64,7 +64,7 @@ final class CloudSyncEngine: NSObject {
 
     /// Diagnostics: every sync-relevant step lands here. Two sinks on
     /// purpose — os_log at NOTICE (persists; Console.app can filter
-    /// subsystem `top.hapaul.qianlai` category `cloudsync` even after the
+    /// subsystem `top.hapaul.qianlai.local` category `cloudsync` even after the
     /// fact) AND, in DEBUG builds, a plain `print` (stdout), because
     /// os_log's INFO and even NOTICE lines do not appear in Xcode's debug
     /// console — which is exactly where a user triaging cross-device sync
@@ -73,7 +73,7 @@ final class CloudSyncEngine: NSObject {
     /// Internal (not private) so the app delegate's push-registration
     /// logging rides the same `[cloudsync]` channel (AC3.1 triage).
     nonisolated static func logLine(_ message: String) {
-        Logger(subsystem: "top.hapaul.qianlai", category: "cloudsync")
+        Logger(subsystem: "top.hapaul.qianlai.local", category: "cloudsync")
             .notice("\(message, privacy: .public)")
         #if DEBUG
         print("[cloudsync] \(message)")

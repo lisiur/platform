@@ -328,7 +328,6 @@ struct EntryRow: View {
     /// which re-runs this row's body so `title` re-resolves through the
     /// override bundle. Without it the row keeps its first-render string.
     @Environment(\.locale) private var locale
-    @Environment(AuthManager.self) private var auth
 
     let entry: JournalEntry
     let currency: String
@@ -549,18 +548,12 @@ struct EntryRow: View {
     private func participantAvatar(_ participant: EntryParticipant) -> some View {
         let name = participant.user?.name ?? participant.userId
         let initial = String(name.prefix(1)).uppercased()
-        return CachedAvatarImage(
-            url: ProfileStore.absoluteAvatarURL(
-                participant.user?.avatar,
-                baseURL: auth.apiBaseURL
-            ),
-            initial: initial
-        )
-        .font(.caption2.weight(.semibold))
-        .foregroundStyle(.white)
-        .frame(width: participantAvatarSize, height: participantAvatarSize)
-        .background(Circle().fill(Color.accentColor.opacity(0.85)))
-        .clipShape(Circle())
+        return Text(initial)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.white)
+            .frame(width: participantAvatarSize, height: participantAvatarSize)
+            .background(Circle().fill(Color.accentColor.opacity(0.85)))
+            .clipShape(Circle())
     }
 
     /// The settlement drill-down's right-column look, synthesized for

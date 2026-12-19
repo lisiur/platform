@@ -27,15 +27,15 @@ final class PreferenceStoreTests: XCTestCase {
 
     func testDefaultTabsWithoutConfig() {
         XCTAssertEqual(
-            store.visibleTabs(isGuest: false, isProjectScoped: false),
-            [.dashboard, .journal, .members, .profile]
+            store.visibleTabs(isProjectScoped: false),
+            [.dashboard, .journal, .profile]
         )
     }
 
     func testConfiguredOrderAndSelectionAreRespected() {
         store.configuredTabs = [.reports, .journal]
         XCTAssertEqual(
-            store.visibleTabs(isGuest: false, isProjectScoped: false),
+            store.visibleTabs(isProjectScoped: false),
             [.dashboard, .reports, .journal, .profile]
         )
     }
@@ -43,23 +43,15 @@ final class PreferenceStoreTests: XCTestCase {
     func testStatsTabRoundTripsFromConfig() {
         store.configuredTabs = [.journal, .stats]
         XCTAssertEqual(
-            store.visibleTabs(isGuest: false, isProjectScoped: false),
+            store.visibleTabs(isProjectScoped: false),
             [.dashboard, .journal, .stats, .profile]
-        )
-    }
-
-    func testGuestBarIsFixedRegardlessOfConfig() {
-        store.configuredTabs = [.projects, .journal]
-        XCTAssertEqual(
-            store.visibleTabs(isGuest: true, isProjectScoped: false),
-            PreferenceStore.fixedTabs
         )
     }
 
     func testProjectScopedBarIsFixedRegardlessOfConfig() {
         store.configuredTabs = [.reports, .assets]
         XCTAssertEqual(
-            store.visibleTabs(isGuest: false, isProjectScoped: true),
+            store.visibleTabs(isProjectScoped: true),
             PreferenceStore.fixedTabs
         )
     }
@@ -67,23 +59,23 @@ final class PreferenceStoreTests: XCTestCase {
     func testEmptyConfigFallsBackToDefaults() {
         store.configuredTabs = []
         XCTAssertEqual(
-            store.visibleTabs(isGuest: false, isProjectScoped: false),
-            [.dashboard, .journal, .members, .profile]
+            store.visibleTabs(isProjectScoped: false),
+            [.dashboard, .journal, .profile]
         )
     }
 
     func testOversizedConfigIsClampedToTwo() {
-        store.configuredTabs = [.journal, .members, .assets, .projects, .reports]
+        store.configuredTabs = [.journal, .assets, .projects, .reports]
         XCTAssertEqual(
-            store.visibleTabs(isGuest: false, isProjectScoped: false),
-            [.dashboard, .journal, .members, .profile]
+            store.visibleTabs(isProjectScoped: false),
+            [.dashboard, .journal, .assets, .profile]
         )
     }
 
     func testConfigurableTabsExcludePinnedSlots() {
         XCTAssertEqual(
             Set(AppTab.configurableCases),
-            [.journal, .stats, .members, .assets, .projects, .reports]
+            [.journal, .stats, .assets, .projects, .reports]
         )
         XCTAssertFalse(AppTab.dashboard.isConfigurable)
         XCTAssertFalse(AppTab.profile.isConfigurable)
@@ -118,36 +110,60 @@ final class PreferenceStoreTests: XCTestCase {
         )
     }
 
-    // MARK: - Payload mapping
+    // MARK: - Local writes
 
-    func testApplyKeepsValidTabsAndDropsUnknownValues() {
-        // "kindle" is a future client's tab — dropped; the surviving two
-        // fit the 1–2 rule and land in the stored order.
-        store.apply(UserPreferencesResponse(
-            user: TabsPreference(tabs: ["kindle", "reports", "journal"]),
-            ledgers: [:],
-            projects: [:]
-        ))
-        XCTAssertEqual(store.configuredTabs, [.reports, .journal])
-    }
-
-    func testApplyInvalidTabCountFallsBackToDefaults() {
-        store.apply(UserPreferencesResponse(
-            user: TabsPreference(tabs: []),
-            ledgers: [:],
-            projects: [:]
-        ))
-        XCTAssertNil(store.configuredTabs)
+    func testSetTabsWritesLocalMirror() {
+        // The local-only write assigns through the same didSet the seed
+        // reads, so the cache is the store.
+        store.setTabs([.projects, .journal])
+        XCTAssertEqual(store.configuredTabs, [.projects, .journal])
         XCTAssertEqual(
-            store.visibleTabs(isGuest: false, isProjectScoped: false),
-            [.dashboard, .journal, .members, .profile]
+            defaults.stringArray(forKey: "qianlai.preferences.user.tabs"),
+            ["projects", "journal"]
         )
     }
 
-    func testApplyNullUserClearsConfig() {
-        store.configuredTabs = [.assets]
-        store.apply(UserPreferencesResponse(user: nil, ledgers: [:], projects: [:]))
+    func testRestoreTabsClearsConfigAndMirror() {
+        store.setTabs([.projects, .journal])
+        store.restoreTabs()
         XCTAssertNil(store.configuredTabs)
+        XCTAssertNil(defaults.stringArray(forKey: "qianlai.preferences.user.tabs"))
+        XCTAssertEqual(
+            store.visibleTabs(isProjectScoped: false),
+            [.dashboard, .journal, .profile]
+        )
+    }
+
+    func testSetChipFieldsWritesMirror() {
+        store.setChipFields(ledgerId: "l1", projectId: nil, [.account, .budget])
+        store.setChipFields(ledgerId: "l1", projectId: "p1", [.time])
+        XCTAssertEqual(
+            defaults.dictionary(forKey: "qianlai.preferences.ledger.quickEntry.chipFields")
+                as? [String: [String]],
+            ["l1": ["account", "budget"]]
+        )
+        XCTAssertEqual(
+            defaults.dictionary(forKey: "qianlai.preferences.project.quickEntry.chipFields")
+                as? [String: [String]],
+            ["p1": ["time"]]
+        )
+        XCTAssertEqual(
+            store.quickEntryLayout(ledgerId: "l1", projectId: "p1"),
+            QuickEntryLayout(chipFields: [.time])
+        )
+    }
+
+    func testRestoreChipFieldsDropsScopeFromMirror() {
+        store.setChipFields(ledgerId: "l1", projectId: nil, [.memo])
+        store.restoreChipFields(ledgerId: "l1", projectId: nil)
+        XCTAssertNil(store.ledgerChipFields["l1"])
+        XCTAssertNil(
+            defaults.dictionary(forKey: "qianlai.preferences.ledger.quickEntry.chipFields")
+        )
+        XCTAssertEqual(
+            PreferenceStore(defaults: defaults).quickEntryLayout(ledgerId: "l1", projectId: nil),
+            .standard
+        )
     }
 
     // MARK: - Tab cache (launch without flicker)
@@ -157,65 +173,28 @@ final class PreferenceStoreTests: XCTestCase {
         let launched = PreferenceStore(defaults: defaults)
         XCTAssertEqual(launched.configuredTabs, [.reports, .journal])
         XCTAssertEqual(
-            launched.visibleTabs(isGuest: false, isProjectScoped: false),
+            launched.visibleTabs(isProjectScoped: false),
             [.dashboard, .reports, .journal, .profile]
         )
     }
 
     func testCachedArrangementRunsThroughTheSameValidation() {
         // Unknown values dropped, and a survivor count outside the 1–2 rule
-        // is discarded wholesale — the same resolution a server payload
-        // gets, so a cache written by another client can never surface an
+        // is discarded wholesale — the same resolution a fresh write gets,
+        // so a cache written by another build can never surface an
         // arrangement the current rules reject.
         defaults.set(
-            ["kindle", "reports", "journal", "members"],
+            ["kindle", "reports", "journal", "assets"],
             forKey: "qianlai.preferences.user.tabs"
         )
         XCTAssertNil(PreferenceStore(defaults: defaults).configuredTabs)
 
         // A single surviving tab still fits the 1–2 rule and is honored.
-        defaults.set(["members"], forKey: "qianlai.preferences.user.tabs")
+        defaults.set(["journal"], forKey: "qianlai.preferences.user.tabs")
         XCTAssertEqual(
             PreferenceStore(defaults: defaults).configuredTabs,
-            [.members]
+            [.journal]
         )
-    }
-
-    func testApplyMirrorsIntoCache() {
-        store.apply(UserPreferencesResponse(
-            user: TabsPreference(tabs: ["reports", "assets"]),
-            ledgers: [:],
-            projects: [:]
-        ))
-        XCTAssertEqual(
-            defaults.stringArray(forKey: "qianlai.preferences.user.tabs"),
-            ["reports", "assets"]
-        )
-        // A cleared config must not resurrect on the next launch.
-        store.apply(UserPreferencesResponse(user: nil, ledgers: [:], projects: [:]))
-        XCTAssertNil(defaults.stringArray(forKey: "qianlai.preferences.user.tabs"))
-    }
-
-    func testEveryMutationMirrorsIntoCache() {
-        // The optimistic local write (setTabs assigns before its request;
-        // a rollback re-assigns the previous value) flows through the same
-        // didSet, so the cache can be exercised without network.
-        store.configuredTabs = [.projects, .journal]
-        XCTAssertEqual(
-            defaults.stringArray(forKey: "qianlai.preferences.user.tabs"),
-            ["projects", "journal"]
-        )
-        store.configuredTabs = nil
-        XCTAssertNil(defaults.stringArray(forKey: "qianlai.preferences.user.tabs"))
-    }
-
-    func testApplyChipFieldsDropsUnknownFields() {
-        store.apply(UserPreferencesResponse(
-            user: nil,
-            ledgers: ["l1": QuickEntryPreference(quickEntry: .init(chipFields: ["memo", "dragon"]))],
-            projects: [:]
-        ))
-        XCTAssertEqual(store.ledgerChipFields["l1"], [.memo])
     }
 
     // MARK: - Chip cache (launch without flicker)
@@ -243,8 +222,9 @@ final class PreferenceStoreTests: XCTestCase {
     }
 
     func testCachedChipFieldsDropUnknownValues() {
-        // A newer client's field raw value is dropped on read — the same
-        // rule the server payload gets — and the rest of the list survives.
+        // A stale build's field raw value is dropped on read — the same
+        // rule a fresh write's payload gets — and the rest of the list
+        // survives.
         defaults.set(
             ["l1": ["memo", "dragon"]],
             forKey: "qianlai.preferences.ledger.quickEntry.chipFields"
@@ -283,85 +263,5 @@ final class PreferenceStoreTests: XCTestCase {
         XCTAssertNil(
             defaults.dictionary(forKey: "qianlai.preferences.ledger.quickEntry.chipFields")
         )
-    }
-
-    func testApplyReplacesMirroredChipScopes() {
-        store.ledgerChipFields["l1"] = [.memo]
-        store.apply(UserPreferencesResponse(
-            user: nil,
-            ledgers: ["l2": QuickEntryPreference(quickEntry: .init(chipFields: ["time"]))],
-            projects: [:]
-        ))
-        // The apply is a wholesale replacement — a scope the server no
-        // longer returns must not haunt the mirror.
-        XCTAssertEqual(
-            defaults.dictionary(forKey: "qianlai.preferences.ledger.quickEntry.chipFields")
-                as? [String: [String]],
-            ["l2": ["time"]]
-        )
-    }
-
-    func testApplyRoundTripsToANewInstance() {
-        store.apply(UserPreferencesResponse(
-            user: nil,
-            ledgers: ["l1": QuickEntryPreference(quickEntry: .init(chipFields: ["memo", "time"]))],
-            projects: ["p1": QuickEntryPreference(quickEntry: .init(chipFields: []))]
-        ))
-        let launched = PreferenceStore(defaults: defaults)
-        XCTAssertEqual(
-            launched.quickEntryLayout(ledgerId: "l1", projectId: nil),
-            QuickEntryLayout(chipFields: [.memo, .time])
-        )
-        // An empty list from the server stays meaningful through the
-        // mirror — it must not collapse into "absent".
-        XCTAssertEqual(
-            launched.quickEntryLayout(ledgerId: "l1", projectId: "p1"),
-            QuickEntryLayout(chipFields: [])
-        )
-    }
-
-    func testRestoredScopeFallsBackToStandardOnNextLaunch() {
-        // `restoreChipFields` itself needs the network, so the test drives
-        // the same state change it performs offline (the nil assignment;
-        // the didSet is what persists) — the scope drops from the mirror
-        // and the next launch reads "absent", falling back to `.standard`.
-        store.ledgerChipFields["l1"] = [.memo]
-        store.ledgerChipFields["l1"] = nil
-        XCTAssertEqual(
-            PreferenceStore(defaults: defaults).quickEntryLayout(ledgerId: "l1", projectId: nil),
-            .standard
-        )
-    }
-
-    // MARK: - Wire format
-
-    func testDecodePreferencesPayload() throws {
-        let json = """
-        {"user":{"tabs":["journal","members"]},"ledgers":{"l1":{"quickEntry":{"chipFields":["memo"]}}},"projects":{}}
-        """
-        let response = try JSONDecoder().decode(UserPreferencesResponse.self, from: Data(json.utf8))
-        XCTAssertEqual(response.user?.tabs, ["journal", "members"])
-        XCTAssertEqual(response.ledgers["l1"]?.quickEntry.chipFields, ["memo"])
-        XCTAssertEqual(response.projects, [:])
-    }
-
-    func testUpdateTabsBodyEncodesRawValues() throws {
-        let data = try JSONEncoder().encode(UpdateTabsBody(tabs: [.journal, .assets]))
-        let object = try JSONSerialization.jsonObject(with: data) as? [String: [String]]
-        XCTAssertEqual(object, ["tabs": ["journal", "assets"]])
-    }
-
-    func testUpdateQuickEntryBodyEncodesRawValues() throws {
-        let data = try JSONEncoder().encode(UpdateQuickEntryBody(
-            quickEntry: .init(chipFields: [.account, .location])
-        ))
-        let object = try JSONSerialization.jsonObject(with: data) as? [String: [String: [String]]]
-        XCTAssertEqual(object?["quickEntry"]?["chipFields"], ["account", "location"])
-
-        let toggles = try JSONEncoder().encode(UpdateQuickEntryBody(
-            quickEntry: .init(chipFields: [.countsInLedger, .budget])
-        ))
-        let toggleObject = try JSONSerialization.jsonObject(with: toggles) as? [String: [String: [String]]]
-        XCTAssertEqual(toggleObject?["quickEntry"]?["chipFields"], ["countsInLedger", "budget"])
     }
 }

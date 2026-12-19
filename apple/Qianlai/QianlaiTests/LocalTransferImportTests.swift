@@ -213,12 +213,12 @@ final class LocalTransferImportTests: XCTestCase {
         XCTAssertEqual(resolution.issues.count, 2, "unbalanced + unknown-account notes")
 
         // The ledger row: the document's name, no seed (the file brought
-        // the chart), storage .local.
+        // the chart).
         let ledgerRepository = LocalLedgerRepository(database: database)
         let ledger = (try? await ledgerRepository.ledger(id: ledgerId)) ?? nil
         XCTAssertEqual(ledger?.name, "云上的账本")
         XCTAssertEqual(ledger?.currency, "CNY")
-        XCTAssertEqual(ledger?.storage, .local)
+        XCTAssertTrue(ledger?.canPost ?? false)
         let accounts = try await LocalReportRepository(database: database).accounts(ledgerId: ledgerId)
         XCTAssertEqual(accounts.count, 2, "no seed on an import: the document's chart only")
 

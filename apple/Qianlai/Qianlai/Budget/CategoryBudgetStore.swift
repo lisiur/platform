@@ -18,7 +18,6 @@ import Observation
 @MainActor
 @Observable
 final class CategoryBudgetStore {
-    let client = APIClient.shared
 
     private(set) var settings: CategoryBudgetSettings?
     private(set) var isLoading = false
@@ -26,34 +25,21 @@ final class CategoryBudgetStore {
     func load(ledgerId: String, year: Int) async {
         isLoading = true
         defer { isLoading = false }
-        // Local branch (C3): the settings read from the on-device store.
-        if LocalStoreGateway.shared.isLocal(ledgerId),
-           let reportRepository = LocalStoreGateway.shared.reportRepository {
-            settings = try? await reportRepository.categoryBudgetSettings(ledgerId: ledgerId, year: year)
-            return
-        }
-        let query = ApiQuery.build([("year", String(year))])
-        settings = try? await client.request(
-            "GET",
-            "bookkeeping/ledgers/\(ledgerId)/category-budgets\(query)"
-        )
+        // The settings read from the on-device store.
+        guard let reportRepository = LocalStoreGateway.shared.reportRepository else { return }
+        settings = try? await reportRepository.categoryBudgetSettings(ledgerId: ledgerId, year: year)
     }
 
     /// Pins (or re-pins) one category's whole-year amount.
     @discardableResult
     func upsert(ledgerId: String, year: Int, accountId: String, cents: Int) async throws -> CategoryBudgetSettings {
-        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId),
-           let reportRepository = LocalStoreGateway.shared.reportRepository {
-            try await write.upsertCategoryBudget(ledgerId: ledgerId, year: year, accountId: accountId, cents: cents)
-            let saved = try await reportRepository.categoryBudgetSettings(ledgerId: ledgerId, year: year)
-            settings = saved
-            return saved
+        guard let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId),
+              let reportRepository = LocalStoreGateway.shared.reportRepository
+        else {
+            throw LocalStoreError.storageUnavailable
         }
-        let saved: CategoryBudgetSettings = try await client.request(
-            "PUT",
-            "bookkeeping/ledgers/\(ledgerId)/category-budgets",
-            body: UpsertCategoryBudgetBody(year: year, accountId: accountId, cents: cents)
-        )
+        try await write.upsertCategoryBudget(ledgerId: ledgerId, year: year, accountId: accountId, cents: cents)
+        let saved = try await reportRepository.categoryBudgetSettings(ledgerId: ledgerId, year: year)
         settings = saved
         return saved
     }
@@ -62,21 +48,13 @@ final class CategoryBudgetStore {
     /// swipe-to-delete). Idempotent server-side.
     @discardableResult
     func delete(ledgerId: String, year: Int, accountId: String) async throws -> CategoryBudgetSettings {
-        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId),
-           let reportRepository = LocalStoreGateway.shared.reportRepository {
-            try await write.deleteCategoryBudget(ledgerId: ledgerId, year: year, accountId: accountId)
-            let saved = try await reportRepository.categoryBudgetSettings(ledgerId: ledgerId, year: year)
-            settings = saved
-            return saved
+        guard let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId),
+              let reportRepository = LocalStoreGateway.shared.reportRepository
+        else {
+            throw LocalStoreError.storageUnavailable
         }
-        let query = ApiQuery.build([
-            ("year", String(year)),
-            ("accountId", accountId),
-        ])
-        let saved: CategoryBudgetSettings = try await client.request(
-            "DELETE",
-            "bookkeeping/ledgers/\(ledgerId)/category-budgets\(query)"
-        )
+        try await write.deleteCategoryBudget(ledgerId: ledgerId, year: year, accountId: accountId)
+        let saved = try await reportRepository.categoryBudgetSettings(ledgerId: ledgerId, year: year)
         settings = saved
         return saved
     }

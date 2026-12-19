@@ -216,7 +216,7 @@ struct StatKindDetailView: View {
             }
             applyPayloadAxes()
             await store.load(ledgerId: ledger.id)
-            await memberStore.load(ledgerId: ledger.id, myUserId: nil)
+            await memberStore.load(ledgerId: ledger.id)
         }
     }
 
@@ -279,7 +279,6 @@ struct StatKindDetailView: View {
     /// The chart entry's visibility gate. A load in flight is not an
     /// empty set — the gate only closes on a CONFIRMED-empty first page.
     private var showsStatsButton: Bool {
-        guard !ledger.isGuest else { return false }
         if store.hasLoadedOnce, store.entries.isEmpty { return false }
         return true
     }

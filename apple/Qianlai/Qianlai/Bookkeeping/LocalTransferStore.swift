@@ -4,41 +4,30 @@
 //
 
 import Foundation
-import GRDB
 import Observation
 import os
 
-/// The local ledger's three transfer flows (T3), one store:
+/// The local ledger's transfer flows (T3), one store:
 ///
 /// - **备份导出** (T3.4): the local zip built by `LocalTransferExport`,
-///   dropped in the same Documents/Exports folder the cloud export uses;
+///   dropped in the Documents/Exports folder;
 /// - **导入为本地账本** (T3.3): a picked backup archive decoded locally
-///   (the "preview" is the decode itself — nothing server-side exists
-///   for a local ledger), then committed into a new local ledger;
-/// - **升级为云账本** (T3.2): the SAME export zip posted through the
-///   existing transfers preview→commit endpoints (new mode), the local
-///   copy and its iCloud zone deleted on success — the one migration
-///   path, one-way by the已拍板 rule.
+///   (the "preview" is the decode itself — nothing server-side exists),
+///   then committed into a new local ledger;
+/// - **导入到当前账本** (ISSUE-477): the same decode merged into an
+///   existing local ledger.
 ///
-/// `client` and `database` are injectable: the upgrade tests drive a real
-/// `APIClient` against a URLProtocol stub (the "测试服务端"), the transfer
-/// tests build on an in-memory database.
+/// `database` is injectable: the transfer tests build on an in-memory
+/// database.
 @MainActor
 @Observable
 final class LocalTransferStore {
-    private static let logger = Logger(subsystem: "top.hapaul.qianlai", category: "LocalTransfer")
+    private static let logger = Logger(subsystem: "top.hapaul.qianlai.local", category: "LocalTransfer")
 
-    /// 20,000 — the upgrade's entry cap (`import.service.ts:61`,
-    /// `MAX_IMPORT_ENTRIES`); the server refuses a bigger commit, so the
-    /// precheck refuses first with AC5.2's message.
-    static let maxUpgradableEntries = 20_000
-
-    let client: APIClient
     /// nil = the app's gateway database (production); tests inject their own.
     private let database: LocalDatabase?
 
-    init(client: APIClient = .shared, database: LocalDatabase? = nil) {
-        self.client = client
+    init(database: LocalDatabase? = nil) {
         self.database = database
     }
 
@@ -103,8 +92,8 @@ final class LocalTransferStore {
         }
     }
 
-    /// The cloud export's own write rule (LedgerTransferStore), mirrored
-    /// so both flavors land in the same folder with the same name shape.
+    /// The backup's write rule: one Documents/Exports folder, one name
+    /// shape, shared by every export flavor.
     nonisolated static func writeExport(_ data: Data, ledgerName: String) throws -> URL {
         let directory = FileManager.default
             .urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -379,199 +368,6 @@ final class LocalTransferStore {
             Self.logger.error("Local merge commit failed: \(String(describing: error), privacy: .public)")
             mergePhase = .failed(error.localizedDescription)
             return nil
-        }
-    }
-
-    // MARK: - Upgrade to cloud (T3.2)
-
-    enum UpgradePhase: Equatable {
-        case idle
-        /// The precheck refused — `tooManyEntries` carries AC5.2's rule.
-        case precheckFailed(count: Int)
-        /// Login-first flow: the sheet shows the sign-in step (AC9.3).
-        case needsLogin
-        /// The server preview is on screen, waiting for the confirm tap.
-        case ready(LedgerImportPreview)
-        case committing
-        /// A commit failure — `halfLedgerName` is the same-named cloud
-        /// ledger the retry guidance offers to delete (AC5.3).
-        case failed(message: String, halfLedgerName: String?, pendingName: String?)
-        case done(newLedgerId: String, deletedLocalLedgerId: String)
-    }
-
-    /// What stays pending between preview and commit: the exact zip the
-    /// server hashed (a retry must be byte-identical), its target name,
-    /// the local ledger it replaces, and the preview's token.
-    private struct PendingUpgrade {
-        var zip: Data
-        var name: String
-        var ledgerId: String
-        var previewToken: String
-    }
-
-    private(set) var upgradePhase: UpgradePhase = .idle
-    private var pendingUpgrade: PendingUpgrade?
-
-    /// Counts the ledger's entries for the precheck display.
-    func entryCount(ledgerId: String) async -> Int {
-        guard let gateway = database ?? LocalStoreGateway.shared.database else { return 0 }
-        return (try? await gateway.writer.read { db in
-            try Int.fetchOne(
-                db,
-                sql: "SELECT COUNT(*) FROM qianlai_journal_entry WHERE ledger_id = ?",
-                arguments: [ledgerId]
-            )
-        }) ?? 0
-    }
-
-    func resetUpgrade() {
-        pendingUpgrade = nil
-        upgradePhase = .idle
-    }
-
-    /// Runs the entry-count precheck (AC5.2) and, passing it, builds the
-    /// transfer zip — the install identity remapped onto the signed-in
-    /// account (C8) — and posts the preview. AC9.3: 未登录发起升级先引导
-    /// 登录，`actor` 为空即落到 `needsLogin`，登录后原样继续。
-    func prepareUpgrade(ledger: QianlaiLedger, actor: User?) async {
-        upgradePhase = .idle
-        pendingUpgrade = nil
-        guard let repository = exportRepository else {
-            upgradePhase = .failed(message: "本地存储不可用", halfLedgerName: nil, pendingName: ledger.name)
-            return
-        }
-        let count = await entryCount(ledgerId: ledger.id)
-        if count > Self.maxUpgradableEntries {
-            upgradePhase = .precheckFailed(count: count)
-            return
-        }
-        guard let actor else {
-            upgradePhase = .needsLogin
-            return
-        }
-        do {
-            let remap = LocalTransferExport.IdentityRemap(
-                fromUserId: LocalIdentity.userId,
-                toKey: actor.id,
-                toName: actor.name ?? actor.email ?? LocalIdentity.displayName,
-                toEmail: actor.email
-            )
-            let zip = try await repository.backupZip(
-                ledgerId: ledger.id,
-                includePhotos: true,
-                timezoneOffsetMinutes: TimeZone.current.secondsFromGMT() / 60,
-                remap: remap
-            )
-            let preview: LedgerImportPreview = try await client.postMultipart(
-                "bookkeeping/transfers/preview",
-                fileData: zip,
-                fileName: "\(ledger.name).zip",
-                mimeType: "application/zip",
-                fields: targetFields(name: ledger.name)
-            )
-            pendingUpgrade = PendingUpgrade(
-                zip: zip, name: ledger.name,
-                ledgerId: ledger.id, previewToken: preview.previewToken
-            )
-            upgradePhase = .ready(preview)
-        } catch {
-            Self.logger.error("Upgrade preview failed: \(String(describing: error), privacy: .public)")
-            upgradePhase = .failed(message: error.localizedDescription, halfLedgerName: nil, pendingName: ledger.name)
-        }
-    }
-
-    private func targetFields(name: String) -> [(name: String, value: String)] {
-        var fields: [(name: String, value: String)] = [("target", "new")]
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            fields.append((name: "ledgerName", value: trimmed))
-        }
-        return fields
-    }
-
-    /// Commits the previewed upgrade. Success deletes the local copy and
-    /// its iCloud zone (Q3: 升级即迁移 — the delete writes the tombstone
-    /// and queues the zone deletion, the phase 2 machinery) and reloads
-    /// the ledger list. Failure keeps the zip pending — the server only
-    /// accepts the exact bytes that were previewed — and reports any
-    /// same-named cloud ledger for the AC5.3 guidance.
-    @discardableResult
-    func commitUpgrade(ledgerStore: LedgerStore) async -> Bool {
-        guard let pending = pendingUpgrade else {
-            upgradePhase = .failed(message: "请重新发起升级", halfLedgerName: nil, pendingName: nil)
-            return false
-        }
-        // Retry-able from both the fresh preview and a failed commit — the
-        // pending zip is byte-identical either way (AC5.3's delete-then-
-        // retry walks the failed state). A fresh preview with blocking
-        // findings still refuses.
-        if case .ready(let preview) = upgradePhase, !preview.canCommit {
-            return false
-        }
-        upgradePhase = .committing
-        let localLedgerId = pending.ledgerId
-        do {
-            let result: LedgerImportResult = try await client.postMultipart(
-                "bookkeeping/transfers/commit",
-                fileData: pending.zip,
-                fileName: "\(pending.name).zip",
-                mimeType: "application/zip",
-                fields: targetFields(name: pending.name) + [
-                    (name: "previewToken", value: pending.previewToken)
-                ]
-            )
-            // 迁移收尾: the local copy goes with its zone — the
-            // repository's delete (tombstone + zone deletion), the
-            // registry refresh. The caller reloads the ledger list.
-            let database = self.database ?? LocalStoreGateway.shared.database
-            if let database {
-                try await LocalLedgerRepository(database: database).delete(localLedgerId)
-                await LocalStoreGateway.shared.refreshRegistry()
-            }
-            if ledgerStore.activeLedger?.id == localLedgerId {
-                ledgerStore.setActive(nil)
-            }
-            upgradePhase = .done(newLedgerId: result.ledgerId, deletedLocalLedgerId: localLedgerId)
-            pendingUpgrade = nil
-            return true
-        } catch {
-            Self.logger.error("Upgrade commit failed: \(String(describing: error), privacy: .public)")
-            let halfLedger = Self.halfLedgerCandidate(named: pending.name, in: ledgerStore.ledgers)
-            upgradePhase = .failed(
-                message: error.localizedDescription,
-                halfLedgerName: halfLedger?.name,
-                pendingName: pending.name
-            )
-            return false
-        }
-    }
-
-    /// The same-named active CLOUD ledger a failed commit may have left
-    /// half-built (AC5.3) — pure so the guidance logic is testable
-    /// without a live ledger store.
-    nonisolated static func halfLedgerCandidate(named name: String, in ledgers: [QianlaiLedger]) -> QianlaiLedger? {
-        ledgers.first { candidate in
-            !candidate.isLocal
-                && candidate.isActive
-                && candidate.name.trimmingCharacters(in: .whitespacesAndNewlines) == name
-        }
-    }
-
-    /// Deletes the half-made cloud ledger a failed commit may have left
-    /// (AC5.3's retry guidance — the server's chunked write can strand a
-    /// partial ledger; retrying without deleting it would land on
-    /// "name (2)" and leave two).
-    @discardableResult
-    func deleteHalfLedger(named name: String, ledgerStore: LedgerStore) async -> Bool {
-        guard let ledger = Self.halfLedgerCandidate(named: name, in: ledgerStore.ledgers) else {
-            return false
-        }
-        do {
-            try await ledgerStore.delete(ledger)
-            return true
-        } catch {
-            Self.logger.error("Half-ledger delete failed: \(String(describing: error), privacy: .public)")
-            return false
         }
     }
 }

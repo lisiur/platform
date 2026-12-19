@@ -9,10 +9,9 @@ import WidgetKit
 import SwiftUI
 
 /// The summary widget: when the app's ledger switcher has a project claiming
-/// scope, it shows that project's statement totals; otherwise the guest-free
-/// active ledger's dashboard. Data comes from the same endpoints the app
-/// uses, resolved against the scope the app mirrors into the shared App
-/// Group suite.
+/// scope, it shows that project's statement totals; otherwise the active
+/// ledger's dashboard. Data comes from the snapshots the app mirrors into
+/// the shared App Group suite — the widget never fetches.
 struct SummaryWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "QianlaiSummary", provider: SummaryProvider()) { entry in
@@ -41,9 +40,6 @@ nonisolated struct SummaryPresentation {
     let net: Double
     let recentEntries: [WidgetRecentEntry]
     let generatedAt: Date
-    /// True when the scoped project belongs to a ledger the viewer is only
-    /// a guest of — selects the person-badged folder glyph.
-    let isGuestScope: Bool
 
     static func ledger(
         _ snapshot: WidgetSnapshot,
@@ -59,12 +55,11 @@ nonisolated struct SummaryPresentation {
             totalIncome: snapshot.totalIncome,
             net: snapshot.net,
             recentEntries: snapshot.recentEntries,
-            generatedAt: snapshot.generatedAt,
-            isGuestScope: false
+            generatedAt: snapshot.generatedAt
         )
     }
 
-    static func project(_ snapshot: WidgetProjectSnapshot, isGuest: Bool) -> SummaryPresentation {
+    static func project(_ snapshot: WidgetProjectSnapshot) -> SummaryPresentation {
         SummaryPresentation(
             scopeName: snapshot.name,
             isProjectScope: true,
@@ -74,16 +69,12 @@ nonisolated struct SummaryPresentation {
             totalIncome: snapshot.totalIncome,
             net: snapshot.net,
             recentEntries: snapshot.recentEntries,
-            generatedAt: snapshot.generatedAt,
-            isGuestScope: isGuest
+            generatedAt: snapshot.generatedAt
         )
     }
 
-    /// The folder glyph marking a project scope, person-badged when it is a
-    /// shared (guest) project.
-    var scopeSymbol: String {
-        isGuestScope ? "folder.badge.person.crop" : "folder"
-    }
+    /// The folder glyph marking a project scope.
+    var scopeSymbol: String { "folder" }
 }
 
 // MARK: - Timeline
@@ -92,9 +83,9 @@ nonisolated struct SummaryEntry: TimelineEntry {
     /// What the timeline entry renders.
     enum Content {
         case data(SummaryPresentation)
-        /// The last good numbers, rendered when a refresh failed.
+        /// The last good numbers, rendered when the snapshot is stale (the
+        /// app last opened in a previous month).
         case offline(SummaryPresentation)
-        case signedOut
         case unavailable
 
         /// Gallery/placeholder sample data — never fetched.
@@ -129,8 +120,8 @@ struct SummaryProvider: TimelineProvider {
     }
 
     nonisolated func getSnapshot(in context: Context, completion: @escaping (SummaryEntry) -> Void) {
-        // Gallery previews get the sample data without a network walk;
-        // real placements fetch.
+        // Gallery previews get the sample data without a snapshot read;
+        // real placements read the mirrored scope.
         guard !context.isPreview else {
             completion(SummaryEntry(date: Date(), content: .sample))
             return
@@ -151,137 +142,34 @@ struct SummaryProvider: TimelineProvider {
     }
 
     private static func loadEntry(now: Date = Date()) async -> SummaryEntry {
-        // T4.1 (AC4.3): a LOCAL active ledger renders from the snapshot the
-        // app publishes into the `local.` key domain — no server resource
-        // exists for it, so the fetch walk below can neither refresh nor
-        // even address it. Sign-in state is irrelevant here: the snapshot
-        // survives cloud sign-out (AC9.2) and the app republishes it after
-        // every dashboard load and posting, driving reloads itself.
-        if let ledger = WidgetDataStore.loadActiveLedger(), ledger.isLocal {
-            if let snapshot = WidgetDataStore.loadSnapshot(), snapshot.ledgerId == ledger.id {
-                // A current-month window reads as live data; an older one
-                // (the app last opened in a previous month) keeps the
-                // honest "Updated …" caption instead of wearing the stale
-                // month as if it were now.
-                let content: SummaryEntry.Content =
-                    snapshot.month == AppDates.currentYearMonth
-                    ? .data(.ledger(snapshot, ledgerName: ledger.name, currency: ledger.currency))
-                    : .offline(.ledger(snapshot, ledgerName: ledger.name, currency: ledger.currency))
-                return SummaryEntry(date: now, content: content)
-            }
-            // Nothing published yet (fresh ledger, app hasn't loaded a
-            // dashboard) — and no fetch could produce numbers either.
-            return SummaryEntry(date: now, content: .unavailable)
-        }
-        guard APIClient.shared.sessionToken != nil else {
-            return SummaryEntry(date: now, content: .signedOut)
-        }
+        // The local snapshot is the only data source (AC4.3): the app
+        // republishes it after every dashboard load, posting, and scope
+        // switch, driving reloads itself. The widget reads the mirrored
+        // domain — no network walk exists.
+        let ledger = WidgetDataStore.loadActiveLedger()
         // A project claiming scope in the switcher is the active surface —
-        // the widget summarizes its statement. Guests land here too: their
-        // invited project is the one scope they may see.
-        if let scoped = WidgetDataStore.loadScopedProject() {
-            do {
-                let report: ProjectReport = try await APIClient.shared.request(
-                    "GET",
-                    "bookkeeping/ledgers/\(scoped.ledgerId)/projects/\(scoped.id)/report"
-                )
-                let entries = (try? await fetchProjectEntries(
-                    ledgerId: scoped.ledgerId,
-                    projectId: scoped.id
-                )) ?? []
-                let snapshot = WidgetProjectSnapshot(
-                    project: scoped,
-                    statement: report.statement,
-                    recentEntries: entries
-                )
-                WidgetDataStore.saveProjectSnapshot(snapshot)
-                return SummaryEntry(
-                    date: now,
-                    content: .data(.project(snapshot, isGuest: WidgetDataStore.loadAppActiveLedgerIsGuest()))
-                )
-            } catch {
-                if let cached = WidgetDataStore.loadProjectSnapshot() {
-                    return SummaryEntry(
-                        date: now,
-                        content: .offline(.project(cached, isGuest: WidgetDataStore.loadAppActiveLedgerIsGuest()))
-                    )
-                }
-                return SummaryEntry(date: now, content: .unavailable)
-            }
+        // the widget summarizes its (locally mirrored) statement.
+        if let scoped = WidgetDataStore.loadScopedProject(),
+           let cached = WidgetDataStore.loadProjectSnapshot(),
+           cached.projectId == scoped.id {
+            return SummaryEntry(date: now, content: .data(.project(cached)))
         }
-        do {
-            // The app mirrors the guest-free active ledger into the shared
-            // suite, so the common case resolves name and currency with no
-            // request; without a mirror fall back to the same chain —
-            // guest ledgers are excluded, their stats are invisible to the
-            // invited member.
-            let ledger: QianlaiLedger
-            if let mirrored = WidgetDataStore.loadActiveLedger() {
-                ledger = mirrored
-            } else {
-                let response: LedgersResponse = try await APIClient.shared.request("GET", "bookkeeping/ledgers")
-                guard
-                    let resolved = WidgetDataStore.resolveWidgetLedger(
-                        from: response.ledgers,
-                        storedId: WidgetDataStore.loadActiveLedgerId()
-                    )
-                else {
-                    return SummaryEntry(date: now, content: .unavailable)
-                }
-                ledger = resolved
-            }
-            // Same window the app's dashboard sends: the viewer's LOCAL
-            // month. Omitting the window would fall back to the server's
-            // current-UTC-month default, which in timezones east of UTC
-            // sums a day-shifted slice (entries recorded on the 1st before
-            // 08:00 land in the previous month) — the widget's totals must
-            // match the app's to the entry.
-            let window = AppDates.monthWindow()
-            let query = ApiQuery.build([
-                ("from", ApiQuery.iso(window.from)),
-                ("to", ApiQuery.iso(window.to)),
-            ])
-            let dashboard: Dashboard = try await APIClient.shared.request(
-                "GET",
-                "bookkeeping/ledgers/\(ledger.id)/reports/dashboard\(query)"
-            )
-            let snapshot = WidgetSnapshot(
-                ledgerId: ledger.id,
-                dashboard: dashboard,
-                month: AppDates.currentYearMonth
-            )
-            WidgetDataStore.saveSnapshot(snapshot)
-            return SummaryEntry(
-                date: now,
-                content: .data(.ledger(snapshot, ledgerName: ledger.name, currency: ledger.currency))
-            )
-        } catch {
-            // The cached snapshot renders only while it still belongs to the
-            // mirrored ledger — after a switch, A's numbers must never wear
-            // B's name.
-            let ledger = WidgetDataStore.loadActiveLedger()
-            if let snapshot = WidgetDataStore.loadSnapshot(), snapshot.ledgerId == ledger?.id {
-                return SummaryEntry(
-                    date: now,
-                    content: .offline(
-                        .ledger(snapshot, ledgerName: ledger?.name, currency: ledger?.currency)
-                    )
-                )
-            }
-            return SummaryEntry(date: now, content: .unavailable)
+        if let ledger,
+           let snapshot = WidgetDataStore.loadSnapshot(),
+           snapshot.ledgerId == ledger.id {
+            // A current-month window reads as live data; an older one
+            // (the app last opened in a previous month) keeps the
+            // honest "Updated …" caption instead of wearing the stale
+            // month as if it were now.
+            let content: SummaryEntry.Content =
+                snapshot.month == AppDates.currentYearMonth
+                ? .data(.ledger(snapshot, ledgerName: ledger.name, currency: ledger.currency))
+                : .offline(.ledger(snapshot, ledgerName: ledger.name, currency: ledger.currency))
+            return SummaryEntry(date: now, content: content)
         }
-    }
-
-    private static func fetchProjectEntries(ledgerId: String, projectId: String) async throws -> [WidgetRecentEntry] {
-        let query = ApiQuery.build([
-            ("project", projectId),
-            ("limit", "5"),
-        ])
-        let response: EntriesResponse = try await APIClient.shared.request(
-            "GET",
-            "bookkeeping/ledgers/\(ledgerId)/entries\(query)"
-        )
-        return response.entries.prefix(5).map(WidgetRecentEntry.init(entry:))
+        // Nothing published yet (fresh ledger, app hasn't loaded a
+        // dashboard, or the scope moved to a project without a snapshot).
+        return SummaryEntry(date: now, content: .unavailable)
     }
 }
 
@@ -295,13 +183,13 @@ private extension Color {
 }
 
 nonisolated enum WidgetLinks {
-    static let quickEntry = URL(string: "qianlai://quick-entry")!
-    static let dashboard = URL(string: "qianlai://dashboard")!
+    static let quickEntry = URL(string: "qianlailocal://quick-entry")!
+    static let dashboard = URL(string: "qianlailocal://dashboard")!
 }
 
 /// Shared refresh scheduling: the top of the next local hour. The app
-/// additionally reloads timelines after every posting, scope switch, and
-/// sign-out; the hourly walk is the self-healing backstop.
+/// additionally reloads timelines after every posting and scope switch;
+/// the hourly walk is the self-healing backstop.
 nonisolated enum WidgetRefresh {
     static func nextHour() -> Date {
         Calendar.current.nextDate(
@@ -324,12 +212,6 @@ struct SummaryEntryView: View {
                 content(presentation: presentation, offline: nil)
             case let .offline(presentation):
                 content(presentation: presentation, offline: presentation.generatedAt)
-            case .signedOut:
-                placeholder(
-                    icon: "person.crop.circle",
-                    title: L10n.string("widget.signedOutTitle", defaultValue: "Not Signed In"),
-                    message: L10n.string("widget.signedOutMessage", defaultValue: "Open Qianlai to see your balances.")
-                )
             case .unavailable:
                 placeholder(
                     icon: "arrow.clockwise",

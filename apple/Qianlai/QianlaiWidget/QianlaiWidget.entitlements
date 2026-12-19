@@ -4,11 +4,11 @@
 <dict>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.top.hapaul.qianlai</string>
+		<string>group.top.hapaul.qianlai.local</string>
 	</array>
 	<key>keychain-access-groups</key>
 	<array>
-		<string>$(AppIdentifierPrefix)top.hapaul.qianlai.shared</string>
+		<string>$(AppIdentifierPrefix)top.hapaul.qianlai.local.shared</string>
 	</array>
 </dict>
 </plist>

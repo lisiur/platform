@@ -60,7 +60,6 @@ struct ProjectEntriesDetailView: View {
     @Environment(ProjectStore.self) private var projectStore
     @Environment(ReportStore.self) private var reportStore
     @Environment(BackgroundSettings.self) private var backgroundSettings
-    @Environment(AuthManager.self) private var auth
     @Environment(ToastCenter.self) private var toast
     @Environment(\.locale) private var locale
 
@@ -277,7 +276,9 @@ struct ProjectEntriesDetailView: View {
         let truncated = Array(allEntries.prefix(Self.shareEntriesCap))
         let projectName = projectStore.projects(for: ledger.id)
             .first(where: { $0.id == projectId })?.name ?? ""
-        let avatarImage = await loadAvatar(for: summaryRow.avatar)
+        // No avatar bitmaps exist in the local-only product line — the
+        // share card renders the initial-letter fallback circle.
+        let avatarImage: PlatformImage? = nil
         let content = MemberSettlementShareCard(
             projectName: projectName,
             member: summaryRow,
@@ -298,17 +299,6 @@ struct ProjectEntriesDetailView: View {
         #elseif canImport(AppKit)
         return renderer.nsImage
         #endif
-    }
-
-    /// ImageRenderer snapshots synchronously — AsyncImage never lands. The
-    /// member's avatar goes through the session avatar cache ahead of time
-    /// (usually already warm from the rows the share was opened from) so
-    /// the rendered circle is either the bitmap or the initial-letter
-    /// fallback, never blank.
-    private func loadAvatar(for path: String?) async -> PlatformImage? {
-        guard let url = ProfileStore.absoluteAvatarURL(path, baseURL: auth.apiBaseURL)
-        else { return nil }
-        return await AvatarImageCache.shared.image(for: url)
     }
 
     private var currentMemberUserIds: [String]? {
@@ -382,22 +372,23 @@ struct ProjectEntriesDetailView: View {
         await loadMemberCategories()
     }
 
-    /// The member settlement page's composition: the category summary of
-    /// exactly the entry set this page lists, at the member's OWN share —
-    /// `shareMode=member` (the settlement table's split math, paired with
+    /// The settlement page's composition: the category summary of exactly
+    /// the entry set this page lists, at the person's OWN share —
+    /// `shareMode=.member` (the settlement table's split math, paired with
     /// the settlement scope's `memberUserId` + project), so the slices sum
-    /// to the member's Share column, not the entries' gross. No window: a
-    /// project's books are all-time. Guests 403 the stat endpoints, so
-    /// they skip the fetch and the card never mounts.
+    /// to the person's Share column, not the entries' gross. No window: a
+    /// project's books are all-time.
     private func loadMemberCategories() async {
         guard case .settlement(let projectId, let userId, _) = scope else { return }
-        guard !ledger.isGuest else { return }
-        let path = ReportPaths.categorySummary(ledgerId: ledger.id, query: [
-            ("projectId", projectId),
-            ("memberUserId", userId),
-            ("shareMode", ReportShareMode.member.rawValue),
-        ])
-        memberCategories = try? await APIClient.shared.request("GET", path)
+        guard let reportRepository = LocalStoreGateway.shared.reportRepository else { return }
+        var filter = LocalJournalFilter()
+        filter.projectId = projectId
+        filter.memberUserId = userId
+        memberCategories = try? await reportRepository.categorySummary(
+            ledgerId: ledger.id,
+            filter: filter,
+            shareMode: .line
+        ) as? CategorySummaryResponse
     }
 }
 

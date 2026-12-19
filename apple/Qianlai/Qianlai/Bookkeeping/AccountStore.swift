@@ -14,7 +14,6 @@ import Observation
 @MainActor
 @Observable
 final class AccountStore {
-    let client = APIClient.shared
 
     private(set) var items: [BookAccount] = []
     private(set) var isLoading = false
@@ -45,8 +44,7 @@ final class AccountStore {
         #if DEBUG
         // Screenshot harness: pre-seed the sample chart so the quick-entry
         // grid renders offline (the matching ledger id also skips `load`).
-        if ProcessInfo.processInfo.hasLaunchFlag("--ui-demo-quick-entry")
-            || ProcessInfo.processInfo.hasLaunchFlag("--ui-demo-quick-entry-recognition") {
+        if ProcessInfo.processInfo.hasLaunchFlag("--ui-demo-quick-entry") {
             seedForDemo(Self.demoAccounts)
         }
         #endif
@@ -81,18 +79,11 @@ final class AccountStore {
         isLoading = true
         defer { isLoading = false }
         do {
-            let accounts: [BookAccount]
-            // Local branch (C3): the chart reads from the on-device store.
-            if LocalStoreGateway.shared.isLocal(ledgerId),
-               let reportRepository = LocalStoreGateway.shared.reportRepository {
-                accounts = try await reportRepository.accounts(ledgerId: ledgerId)
-            } else {
-                let response: AccountsResponse = try await client.request(
-                    "GET",
-                    "bookkeeping/ledgers/\(ledgerId)/accounts"
-                )
-                accounts = response.accounts
+            // The chart reads from the on-device store.
+            guard let reportRepository = LocalStoreGateway.shared.reportRepository else {
+                throw LocalStoreError.storageUnavailable
             }
+            let accounts = try await reportRepository.accounts(ledgerId: ledgerId)
             guard self.ledgerId == ledgerId else { return }
             items = accounts
             loadError = nil
@@ -195,27 +186,13 @@ final class AccountStore {
         meta: [String: JSONValue]?,
         realAccountId: String?
     ) async throws {
-        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) {
-            _ = try await write.createAccount(
-                ledgerId: ledgerId, name: name, type: type,
-                parentId: parent?.id, icon: icon, meta: meta,
-                realAccountId: realAccountId
-            )
-            await reload()
-            return
+        guard let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) else {
+            throw LocalStoreError.storageUnavailable
         }
-        _ = try await client.send(
-            "POST",
-            "bookkeeping/ledgers/\(ledgerId)/accounts",
-            body: CreateAccountBody(
-                name: name,
-                type: type,
-                parentId: parent?.id,
-                icon: icon,
-                meta: meta,
-                realAccountId: realAccountId,
-                linkRealAccount: (type == .asset || type == .liability) && realAccountId != nil
-            )
+        _ = try await write.createAccount(
+            ledgerId: ledgerId, name: name, type: type,
+            parentId: parent?.id, icon: icon, meta: meta,
+            realAccountId: realAccountId
         )
         await reload()
     }
@@ -232,67 +209,36 @@ final class AccountStore {
         realAccountId: String?,
         linkRealAccount: Bool
     ) async throws {
-        if let write = LocalStoreGateway.shared.settingsWrite(for: account.ledgerId) {
-            try await write.updateAccount(
-                ledgerId: account.ledgerId,
-                accountId: account.id,
-                name: name,
-                icon: icon,
-                meta: meta,
-                status: nil,
-                realAccountId: linkRealAccount ? realAccountId : nil,
-                linkRealAccount: linkRealAccount && account.isAssetLike
-            )
-            await reload()
-            return
+        guard let write = LocalStoreGateway.shared.settingsWrite(for: account.ledgerId) else {
+            throw LocalStoreError.storageUnavailable
         }
-        _ = try await client.send(
-            "PATCH",
-            "bookkeeping/ledgers/\(account.ledgerId)/accounts/\(account.id)",
-            body: UpdateAccountBody(
-                name: name,
-                icon: icon,
-                meta: meta,
-                status: nil,
-                realAccountId: realAccountId,
-                linkRealAccount: linkRealAccount && account.isAssetLike
-            )
+        try await write.updateAccount(
+            ledgerId: account.ledgerId,
+            accountId: account.id,
+            name: name,
+            icon: icon,
+            meta: meta,
+            status: nil,
+            realAccountId: linkRealAccount ? realAccountId : nil,
+            linkRealAccount: linkRealAccount && account.isAssetLike
         )
         await reload()
     }
 
     func archiveToggle(_ account: BookAccount) async throws {
         let status = account.isArchived ? "active" : "archived"
-        if let write = LocalStoreGateway.shared.settingsWrite(for: account.ledgerId) {
-            try await write.setAccountStatus(ledgerId: account.ledgerId, accountId: account.id, status: status)
-            await reload()
-            return
+        guard let write = LocalStoreGateway.shared.settingsWrite(for: account.ledgerId) else {
+            throw LocalStoreError.storageUnavailable
         }
-        _ = try await client.send(
-            "PATCH",
-            "bookkeeping/ledgers/\(account.ledgerId)/accounts/\(account.id)",
-            body: UpdateAccountBody(
-                name: nil,
-                icon: nil,
-                meta: nil,
-                status: status,
-                realAccountId: nil,
-                linkRealAccount: false
-            )
-        )
+        try await write.setAccountStatus(ledgerId: account.ledgerId, accountId: account.id, status: status)
         await reload()
     }
 
     func delete(_ account: BookAccount) async throws {
-        if let write = LocalStoreGateway.shared.settingsWrite(for: account.ledgerId) {
-            try await write.deleteAccount(ledgerId: account.ledgerId, accountId: account.id)
-            await reload()
-            return
+        guard let write = LocalStoreGateway.shared.settingsWrite(for: account.ledgerId) else {
+            throw LocalStoreError.storageUnavailable
         }
-        _ = try await client.send(
-            "DELETE",
-            "bookkeeping/ledgers/\(account.ledgerId)/accounts/\(account.id)"
-        )
+        try await write.deleteAccount(ledgerId: account.ledgerId, accountId: account.id)
         await reload()
     }
 
@@ -369,28 +315,16 @@ final class AccountStore {
         )
     }
 
-    /// Sends a prepared reorder and refreshes; a failure reloads first so
-    /// the optimistic local order drops back to the server's.
+    /// Commits a prepared reorder and refreshes.
     func commitMove(_ body: ReorderAccountsBody) async throws {
         guard let ledgerId else { return }
-        if let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) {
-            try await write.reorderAccounts(
-                ledgerId: ledgerId,
-                items: body.items.map { ($0.id, $0.parentId, $0.sortOrder) }
-            )
-            await reload()
-            return
+        guard let write = LocalStoreGateway.shared.settingsWrite(for: ledgerId) else {
+            throw LocalStoreError.storageUnavailable
         }
-        do {
-            _ = try await client.send(
-                "POST",
-                "bookkeeping/ledgers/\(ledgerId)/accounts/reorder",
-                body: body
-            )
-        } catch {
-            await reload()
-            throw error
-        }
+        try await write.reorderAccounts(
+            ledgerId: ledgerId,
+            items: body.items.map { ($0.id, $0.parentId, $0.sortOrder) }
+        )
         await reload()
     }
 
@@ -404,34 +338,23 @@ final class AccountStore {
         date: Date,
         memo: String?
     ) async throws -> Bool {
-        if let write = LocalStoreGateway.shared.settingsWrite(for: account.ledgerId),
-           let journalWrite = LocalStoreGateway.shared.journalWrite(for: account.ledgerId) {
-            // The local adjustment posts through the same validation and
-            // entryNo counter as any entry — `write` here is the settings
-            // facade's guard, the entry lands via the journal writer.
-            let adjusted = try await journalWrite.setBalance(
-                ledgerId: account.ledgerId,
-                accountId: account.id,
-                balance: balance,
-                date: date,
-                memo: memo,
-                actorId: LocalIdentity.userId
-            ).adjusted
-            await reload()
-            return adjusted
+        guard let write = LocalStoreGateway.shared.settingsWrite(for: account.ledgerId),
+              let journalWrite = LocalStoreGateway.shared.journalWrite(for: account.ledgerId)
+        else {
+            throw LocalStoreError.storageUnavailable
         }
-        let response: SetBalanceResponse = try await client.request(
-            "POST",
-            "bookkeeping/ledgers/\(account.ledgerId)/accounts/\(account.id)/balance",
-            body: SetBalanceBody(
-                balance: balance,
-                // The as-of cutoff is the END of the picked LOCAL day, so
-                // entries recorded on that day count toward the balance.
-                date: ApiQuery.iso(AppDates.localEndOfDay(date)),
-                memo: memo
-            )
-        )
+        // The local adjustment posts through the same validation and
+        // entryNo counter as any entry — `write` here is the settings
+        // facade's guard, the entry lands via the journal writer.
+        let adjusted = try await journalWrite.setBalance(
+            ledgerId: account.ledgerId,
+            accountId: account.id,
+            balance: balance,
+            date: date,
+            memo: memo,
+            actorId: LocalIdentity.userId
+        ).adjusted
         await reload()
-        return response.adjusted
+        return adjusted
     }
 }

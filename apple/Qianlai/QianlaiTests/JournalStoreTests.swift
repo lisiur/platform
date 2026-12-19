@@ -5,7 +5,7 @@
 //  Exercises the pure window arithmetic of JournalStore — the paged
 //  loaded-window refresh plan and the day-slice splice the day-scoped
 //  edit refresh is built on. The network paths themselves stay
-//  untestable (APIClient.shared is not injectable).
+//  sidecars the store merges are not asserted on the store itself).
 //
 
 import XCTest

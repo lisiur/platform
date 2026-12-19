@@ -17,14 +17,12 @@ struct QianlaiApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     #endif
     @Environment(\.scenePhase) private var scenePhase
-    @State private var authManager: AuthManager
     @State private var ledgerStore: LedgerStore
     @State private var realAccountStore: RealAccountStore
     @State private var journalStore = JournalStore()
     @State private var reportStore = ReportStore(seedLastLedger: true)
     @State private var projectStore = ProjectStore()
     @State private var preferenceStore = PreferenceStore()
-    @State private var transferStore = LedgerTransferStore()
     @State private var localTransferStore = LocalTransferStore()
     @State private var backgroundSettings = BackgroundSettings()
     @State private var appearanceSettings = AppearanceSettings()
@@ -39,8 +37,6 @@ struct QianlaiApp: App {
     @State private var localeSettings = LocaleSettings.shared
 
     init() {
-        let authManager = AuthManager()
-        self.authManager = authManager
         self.ledgerStore = LedgerStore()
         self.realAccountStore = RealAccountStore()
         self.toast = ToastCenter()
@@ -79,29 +75,6 @@ struct QianlaiApp: App {
                     ContentView()
                 } else if ProcessInfo.processInfo.hasLaunchFlag("--ui-demo-quick-entry") {
                     QuickEntryDemoScreen()
-                } else if ProcessInfo.processInfo.hasLaunchFlag("--ui-demo-quick-entry-recognition") {
-                    // AI-mode variant: the same sheet seeded with a fake
-                    // recognition — suggestion grid + amount pad offline.
-                    QuickEntryDemoScreen(isRecognitionMode: true)
-                } else if ProcessInfo.processInfo.hasLaunchFlag("--ui-demo-ai-input") {
-                    // The dual-door AI page (screenshot card + hold-to-talk
-                    // voice card) offline — the picking stage needs no
-                    // backend; only a successful pick/parse would.
-                    NavigationStack {
-                        AIBookkeepingView(onRecognition: { _ in })
-                    }
-                } else if ProcessInfo.processInfo.hasLaunchFlag("--ui-demo-voice-recording") {
-                    // The hold-to-talk voice card pinned to its recording
-                    // state offline — verifies the live-transcript layout
-                    // with no mic, no permissions, no server.
-                    NavigationStack {
-                        AIBookkeepingView(onRecognition: { _ in }, voiceDemoStage: .recording)
-                    }
-                } else if ProcessInfo.processInfo.hasLaunchFlag("--ui-demo-voice-parsing") {
-                    // The same card pinned to the parse state.
-                    NavigationStack {
-                        AIBookkeepingView(onRecognition: { _ in }, voiceDemoStage: .parsing)
-                    }
                 } else if ProcessInfo.processInfo.hasLaunchFlag("--ui-demo-theme") {
                     // Theme page without login/backend: verifies the 边框高光
                     // section and the background controls offline. The page
@@ -127,32 +100,16 @@ struct QianlaiApp: App {
                     RangeCardDemo()
                 } else if ProcessInfo.processInfo.hasLaunchFlag("--ui-demo-drill-toolbar") {
                     DrillToolbarDemo()
-                } else if authManager.isRestoringSession {
-                    // Session restore spinner — the brief state between a
-                    // cold launch and the cached/validated session landing.
-                    // The main UI no longer gates on LOGIN (F9): local
-                    // ledgers work signed out, so after restore the app
-                    // always reaches ContentView; the login form lives on
-                    // the profile tab instead of owning the root.
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if authManager.isLoggedIn, authManager.isOnboardingPending {
-                    // First-login guide: self-registered users (flag still
-                    // set) see onboarding instead of the main tabs — the
-                    // one branch that still keys on login.
-                    OnboardingView()
                 } else {
                     ContentView()
                 }
             }
-            .environment(authManager)
             .environment(ledgerStore)
             .environment(realAccountStore)
             .environment(journalStore)
             .environment(reportStore)
             .environment(projectStore)
             .environment(preferenceStore)
-            .environment(transferStore)
             .environment(localTransferStore)
             .environment(backgroundSettings)
             .environment(appearanceSettings)
@@ -212,7 +169,6 @@ struct QianlaiApp: App {
                 // The tab-shell harness must stay un-restored — see the
                 // render branch for why.
                 if !ProcessInfo.processInfo.isTabShellDemo {
-                    await authManager.restoreSession()
                     // The gateway activated in init (registry correct from
                     // the first view mount); activate() is idempotent, this
                     // call just re-affirms for the task path.
@@ -255,14 +211,11 @@ struct QianlaiApp: App {
                     }
                 }
             }
-            .task(id: authManager.isLoggedIn) {
-                // Ledgers load once per session boundary (login/logout) —
-                // and at launch regardless of login state: local ledgers
-                // list signed-out (F9), the cloud fetch inside skips
-                // itself without a session token. Preferences load
+            .task {
+                // Ledgers load at launch: the local list is the store's only
+                // source, and the first frame carries it. Preferences load
                 // alongside — the tab bar renders the cached arrangement
-                // instantly and the fetch only corrects it when the
-                // config changed elsewhere.
+                // instantly.
                 await ledgerStore.load()
                 await preferenceStore.load()
             }
@@ -300,42 +253,17 @@ extension ProcessInfo {
 
 /// Screenshot harness for the quick-entry sheet itself (`AccountStore` seeds
 /// its sample chart when this launch argument is set): renders the real
-/// `QuickEntryView` in bound mode — owner role, no ledger switcher — so the
+/// `QuickEntryView` in bound mode — no ledger switcher — so the
 /// kind tabs, category grid, chip bar, and calculator lay out without a
-/// login or backend. Launch with `--ui-demo-quick-entry`; add
-/// `--ui-demo-quick-entry-recognition` instead to seed a fake recognition
-/// and see the AI surfaces (suggestion grid, amount pad).
+/// backend. Launch with `--ui-demo-quick-entry`.
 private struct QuickEntryDemoScreen: View {
-    var isRecognitionMode = false
-
     var body: some View {
         NavigationStack {
             QuickEntryView(
-                binding: QuickEntryBinding(ledger: Self.demoLedger),
-                recognition: isRecognitionMode
-                    // The fake carries no receipt bytes — the demo surfaces
-                    // are the AI field seeds, not the attachments grid.
-                    ? RecognizedScreenshot(recognition: Self.demoRecognition, imageData: nil)
-                    : nil
+                binding: QuickEntryBinding(ledger: Self.demoLedger)
             )
         }
     }
-
-    /// A fake recognition whose category names resolve against
-    /// `AccountStore.demoAccounts` (交通 / 购物 / 娱乐 are real leaves), so
-    /// the suggestion grid and the prefill behave exactly like production.
-    static let demoRecognition = ScreenshotRecognition(
-        recognized: true,
-        kind: "expense",
-        amount: 42.0,
-        amountAlternatives: [42.5, 40.0, 45.0, 39.9],
-        occurredAt: "2026-09-22T12:30:00",
-        merchant: "全家便利店",
-        memo: "午餐",
-        categoryName: "交通",
-        categoryAlternatives: ["购物", "娱乐"],
-        confidence: "high"
-    )
 
     static let demoLedger: QianlaiLedger = {
         // Two recent categories so the recents row renders above the grid.
@@ -343,18 +271,14 @@ private struct QuickEntryDemoScreen: View {
             RecentCategoryStore.record(id, ledgerId: "demo-ledger", kind: .expense)
         }
         return QianlaiLedger(
-        id: "demo-ledger",
-        ownerId: "demo-owner",
-        name: "演示账本",
-        description: nil,
-        currency: "CNY",
-        status: "active",
-        isDefault: true,
-        createdAt: .now,
-        updatedAt: .now,
-        myRole: .owner,
-        membersCount: 1,
-        shared: false
+            id: "demo-ledger",
+            name: "演示账本",
+            description: nil,
+            currency: "CNY",
+            status: "active",
+            isDefault: true,
+            createdAt: .now,
+            updatedAt: .now
         )
     }()
 }

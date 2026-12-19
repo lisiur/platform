@@ -4,10 +4,6 @@
 <dict>
 	<key>aps-environment</key>
 	<string>development</string>
-	<key>com.apple.developer.applesignin</key>
-	<array>
-		<string>Default</string>
-	</array>
 	<key>com.apple.developer.icloud-container-identifiers</key>
 	<array>
 		<string>iCloud.top.hapaul.qianlai</string>
@@ -18,11 +14,11 @@
 	</array>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.top.hapaul.qianlai</string>
+		<string>group.top.hapaul.qianlai.local</string>
 	</array>
 	<key>keychain-access-groups</key>
 	<array>
-		<string>$(AppIdentifierPrefix)top.hapaul.qianlai.shared</string>
+		<string>$(AppIdentifierPrefix)top.hapaul.qianlai.local.shared</string>
 	</array>
 </dict>
 </plist>

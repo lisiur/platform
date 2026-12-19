@@ -20,24 +20,14 @@ import SwiftUI
 /// pinned to the current month (the funnel's Clear keeps the pin;
 /// history browsing lives on the month view page).
 ///
-/// When a project is scoped — a guest ledger's auto-picked/selected
-/// project, or any role's explicit switcher selection — the dashboard
-/// swaps to the project detail page (statement, settlement, members).
-/// Project-scoped guests don't see the ledger-wide month summary; the
-/// project view is the only surface they have.
+/// When a project is scoped — an explicit switcher selection — the
+/// dashboard swaps to the project detail page (statement, settlement).
 struct DashboardView: View {
     @Environment(LedgerStore.self) private var ledgerStore
     @Environment(ProjectStore.self) private var projectStore
     @Environment(ReportStore.self) private var store
-    @Environment(AuthManager.self) private var authManager
     @Environment(\.locale) private var locale
     @State private var isShowingLedgerForm = false
-    /// The storage class the empty state's create entry presets the form
-    /// with — the signed-out「创建本地账本」entry opens with Local picked
-    /// (AC9.5); nil keeps the form's cloud default. Read at presentation.
-    @State private var emptyStateFormStorage: LedgerStorage?
-    @State private var isShowingSignIn = false
-    @State private var isShowingJoin = false
     @State private var isShowingLedgerManager = false
     /// Push flag for the month view page (the toolbar calendar button) —
     /// registered on the page for the same lazy-container contract.
@@ -102,36 +92,35 @@ struct DashboardView: View {
     /// it pushes.
     @State private var statsTarget: StatsTarget?
 
-    /// The project the dashboard is currently scoped to. Any role can claim
-    /// project scope by explicitly selecting a project in the switcher;
-    /// guest ledgers additionally auto-pick their first project — guests
-    /// default to project scope, full roles default to the ledger-wide view
-    /// until they pick a project. Resolved against `projects(for:)`, never
-    /// the shared `projects` mirror, so background prefetches of other
-    /// ledgers can't surface a foreign project here. While the project is
-    /// still loading we render a spinner so the dashboard doesn't briefly
-    /// flash the "no longer exists" empty state from ProjectDetailView.
+    /// The project the dashboard is currently scoped to. A project scope
+    /// is claimed by explicitly selecting a project in the switcher; the
+    /// ledger-wide view is the default until then. Resolved against
+    /// `projects(for:)`, never the shared `projects` mirror, so background
+    /// prefetches of other ledgers can't surface a foreign project here.
+    /// While the project is still loading we render a spinner so the
+    /// dashboard doesn't briefly flash the "no longer exists" empty state
+    /// from ProjectDetailView.
     private var activeProject: QianlaiProject? {
         guard let ledger = ledgerStore.activeLedger else { return nil }
-        return projectStore.scopedProject(in: ledger.id, isGuestLedger: ledger.isGuest)
+        return projectStore.scopedProject(in: ledger.id)
     }
 
     /// True when the user is in project scope but the project hasn't
     /// finished loading yet (e.g. just tapped a project in the
     /// switcher). Renders a spinner instead of the regular dashboard.
-    /// Non-guest roles only enter the loading window with a pending
-    /// explicit selection — otherwise a plain ledger load would flash
-    /// a spinner instead of the ledger view.
+    /// Only an explicit selection enters the loading window — otherwise
+    /// a plain ledger load would flash a spinner instead of the ledger
+    /// view.
     ///
     /// Resolves through ProjectStore's per-ledger resolved set, not the
     /// transient `isLoading` flag: in the gap between a ledger becoming
     /// active and its project load starting, `isLoading` still reads false,
     /// which used to let this page treat the scope as settled and fire
-    /// ledger-wide report fetches (a guaranteed 403 for guests) before the
-    /// scope resolved and discarded them.
+    /// ledger-wide report fetches before the scope resolved and discarded
+    /// them.
     private var isProjectScopeLoading: Bool {
         guard let ledger = ledgerStore.activeLedger else { return false }
-        guard ledger.isGuest || projectStore.selectedProjectId != nil else { return false }
+        guard projectStore.selectedProjectId != nil else { return false }
         return activeProject == nil && !projectStore.isResolved(ledgerId: ledger.id)
     }
 
@@ -197,8 +186,8 @@ struct DashboardView: View {
     /// scope state the skip decision depends on. Reacting to the scope
     /// settling matters — the loading-window early return below must be
     /// retried once `ProjectStore.load` finishes without producing a
-    /// project (guest with zero projects), or the dashboard would never
-    /// fetch stats for that ledger.
+    /// project (an explicit selection that no longer exists), or the
+    /// dashboard would never fetch stats for that ledger.
     private var dashboardTaskKey: String {
         let ledgerId = ledgerStore.activeLedger?.id ?? "none"
         let projectId = activeProject?.id ?? "none"
@@ -299,34 +288,24 @@ struct DashboardView: View {
             // after it resolves.
             if showsProjectDetail { return }
             guard let ledger = ledgerStore.activeLedger else { return }
-            // The month's records load for every reader — guests included
-            // (the list endpoint works for them); the report endpoints
-            // below 403 guests, so the budget/stat/spending fetches stay
-            // behind the role guard.
-            // A ledger switch must not carry the previous ledger's manual
-            // project filter into this one's list (its id is meaningless
-            // here) — the same projection rule the journal page runs
-            // before its load. The dashboard is always ledger-scope, so
-            // the scope side is permanently nil.
+            // The month's records load for every reader. A ledger switch
+            // must not carry the previous ledger's manual project filter
+            // into this one's list (its id is meaningless here) — the same
+            // projection rule the journal page runs before its load. The
+            // dashboard is always ledger-scope, so the scope side is
+            // permanently nil.
             monthEntryStore.syncScopeProjection(ledgerId: ledger.id, scopeProjectId: nil)
             await monthEntryStore.aim(
                 ledgerId: ledger.id, window: AppDates.monthWindow()
             )
-            // The funnel sheet's participant picker reads this roster;
-            // guests load it too (their fixed members tab proves the
-            // endpoint works for them).
-            await memberStore.load(ledgerId: ledger.id, myUserId: nil)
+            // The funnel sheet's participant picker reads this roster.
+            await memberStore.load(ledgerId: ledger.id)
             // Month writes go through the silent setter: this task fetches
             // immediately below, so the didSet-driven debounced reload
             // would only duplicate the request. This page's share of the
             // fetch is the budget card (plus the ledger-change windowed
             // preload); the stats component fetches its own payloads
             // through `StatsStore`.
-            //
-            // The ledger-wide report endpoints require viewer+ and always
-            // 403 guests, so guests fetch nothing here — their stats live
-            // in the project detail view.
-            guard !ledger.isGuest else { return }
             store.setBudgetMonthSilently(.current)
             await store.load(ledgerId: ledger.id)
             // The category budget card is annual — it re-aims on neither
@@ -343,20 +322,15 @@ struct DashboardView: View {
         // A post/update/delete anywhere bumps the shared epoch — the
         // spending card and the month list both move with it (the list
         // re-read is the Journal tab's own epoch rule, so a fresh post
-        // lands without a pull). Guests get the list refresh only; the
-        // report endpoints 403 them.
+        // lands without a pull).
         .onChange(of: store.journalEpoch) {
             guard !showsProjectDetail, let ledger = ledgerStore.activeLedger else { return }
-            if ledger.isGuest {
-                Task { await monthEntryStore.reload() }
-            } else {
-                Task {
-                    async let entries: () = monthEntryStore.reload()
-                    async let range: () = rangeStore.load(
-                        ledgerId: ledger.id, filters: statsFilters
-                    )
-                    _ = await (entries, range)
-                }
+            Task {
+                async let entries: () = monthEntryStore.reload()
+                async let range: () = rangeStore.load(
+                    ledgerId: ledger.id, filters: statsFilters
+                )
+                _ = await (entries, range)
             }
         }
         // Any structural pick reshapes the range card's fetch the way it
@@ -382,11 +356,6 @@ struct DashboardView: View {
                 return
             }
             guard let ledger = ledgerStore.activeLedger else { return }
-            if ledger.isGuest {
-                // The records are the guest dashboard's only live data.
-                await monthEntryStore.reload()
-                return
-            }
             async let budget: () = store.refreshBudget()
             async let categoryBudget: () = store.loadCategoryBudget(
                 ledgerId: ledger.id, year: AppDates.currentYear
@@ -404,19 +373,9 @@ struct DashboardView: View {
         }
         .sheet(isPresented: $isShowingLedgerForm) {
             NavigationStack {
-                LedgerFormView(ledger: nil, initialStorage: emptyStateFormStorage ?? .cloud)
+                LedgerFormView(ledger: nil)
             }
         }
-        .sheet(isPresented: $isShowingSignIn) {
-            NavigationStack {
-                LoginView()
-            }
-        }
-        #if os(iOS)
-        .sheet(isPresented: $isShowingJoin) {
-            JoinLedgerScanView()
-        }
-        #endif
         // Presented here instead of from the switcher's toolbar menu: a
         // sheet attached inside `ToolbarItem` content is cancelled when the
         // toolbar rebuilds mid-presentation — with no active ledger, the
@@ -425,7 +384,7 @@ struct DashboardView: View {
         // that branch switch, so the sheet survives.
         .sheet(isPresented: $isShowingLedgerManager) {
             NavigationStack {
-                LedgersView(expandGuestLedgers: ledgerStore.activeLedger?.isGuest ?? false)
+                LedgersView()
             }
         }
         // The stat card's drill-downs: the selected month's journal
@@ -482,12 +441,11 @@ struct DashboardView: View {
     /// The calendar and stats buttons as ONE trailing capsule with a
     /// hairline divider between them (the shared ToolbarDividerGroup).
     /// Ledger scope only: the page summarizes the ledger-wide month —
-    /// project scope swaps this whole page — and guests 403 the report
-    /// endpoints the buttons' pages fetch from. Both buttons hide with
-    /// this one gate, so the divider can never outlive either side.
+    /// project scope swaps this whole page. Both buttons hide with this
+    /// one gate, so the divider can never outlive either side.
     @ViewBuilder
     private var calendarStatsGroup: some View {
-        if !showsProjectDetail, ledgerStore.activeLedger?.isGuest == false {
+        if !showsProjectDetail {
             ToolbarDividerGroup(showsDivider: true) {
                 monthCalendarButton
             } trailing: {
@@ -537,11 +495,10 @@ struct DashboardView: View {
         monthEntryStore.statsFilters
     }
 
-    /// Re-fetches the range card for the filters' current shape. Guests
-    /// never fetch it (the endpoint 403s them); in project scope the
-    /// whole summary is off the screen.
+    /// Re-fetches the range card for the filters' current shape. In
+    /// project scope the whole summary is off the screen.
     private func reloadRangeCard() {
-        guard !showsProjectDetail, let ledger = ledgerStore.activeLedger, !ledger.isGuest else { return }
+        guard !showsProjectDetail, let ledger = ledgerStore.activeLedger else { return }
         Task { await rangeStore.load(ledgerId: ledger.id, filters: statsFilters) }
     }
 
@@ -570,76 +527,34 @@ struct DashboardView: View {
         AppDates.monthWindow()
     }
 
-    /// The no-ledger landing (AC9.5). Signed out (C7 gate): the trio —
-    /// create a LOCAL ledger with no account (F9, prominent), the cloud
-    /// path through login, and the footnote naming the difference; the
-    /// join-by-qrcode entry hides (it needs an account). Signed in, the
-    /// long-standing create/join pair stands. The exact presentation is
-    /// human-acceptance scope.
+    /// The no-ledger landing: one create entry (the local store is the
+    /// only ledger type) plus the footnote naming where the data lives.
+    /// The exact presentation is human-acceptance scope.
     private var emptyLedgerState: some View {
-        let capabilities = LedgerCapabilityGate.capabilities(
-            isLoggedIn: authManager.isLoggedIn,
-            ledger: ledgerStore.activeLedger
-        )
-        return VStack(spacing: 28) {
+        VStack(spacing: 28) {
             EmptyStateView(
                 message: L10n.string("dashboard.selectLedger", defaultValue: "Select a ledger to get started"),
                 systemImage: "text.book.closed"
             )
             VStack(spacing: 24) {
-                if capabilities.showsSignedOutEmptyState {
-                    Button {
-                        emptyStateFormStorage = .local
-                        isShowingLedgerForm = true
-                    } label: {
-                        Label(
-                            L10n.string("dashboard.createLocal", defaultValue: "创建本地账本"),
-                            systemImage: "text.book.closed.fill"
-                        )
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    Button {
-                        emptyStateFormStorage = nil
-                        isShowingSignIn = true
-                    } label: {
-                        Label(
-                            L10n.string("dashboard.signInForCloud", defaultValue: "登录后创建云账本"),
-                            systemImage: "person.crop.circle.badge.plus"
-                        )
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                    Text(L10n.string(
-                        "dashboard.signedOutHint",
-                        defaultValue: "本地账本无需登录：数据存本机 + iCloud，离线可用。云账本可多人共享，需登录。"
-                    ))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-                } else {
-                    Button {
-                        emptyStateFormStorage = nil
-                        isShowingLedgerForm = true
-                    } label: {
-                        Label(
-                            L10n.string("ledgers.create", defaultValue: "Create Ledger"),
-                            systemImage: "plus"
-                        )
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    Button {
-                        #if os(iOS)
-                        isShowingJoin = true
-                        #endif
-                    } label: {
-                        Label(L10n.string("dashboard.joinViaQrcode", defaultValue: "Join via qrcode"), systemImage: "qrcode")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+                Button {
+                    isShowingLedgerForm = true
+                } label: {
+                    Label(
+                        L10n.string("ledgers.create", defaultValue: "Create Ledger"),
+                        systemImage: "plus"
+                    )
                 }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                Text(L10n.string(
+                    "dashboard.localFootnote",
+                    defaultValue: "账本数据保存在本设备，并通过你的 iCloud 在你的设备间同步；离线可正常使用。"
+                ))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
             }
         }
     }
@@ -694,66 +609,55 @@ struct DashboardView: View {
             title: AppDates.formatMonthTitle(.current, locale: locale),
             trailing: { headerControls }
         ) {
-            // The local ledger's sync banner (AC3.4) rides ABOVE the
-            // overview card — the in-ledger surface for iCloud-signed-out
-            // / quota / error / photos-pending. It self-hides when there
-            // is nothing to say (see its own doc comment).
-            if ledger.isLocal {
-                LocalLedgerSyncBanner(onOpen: { isShowingSyncDiagnostics = true })
-            }
+            // The local ledger's sync banner rides ABOVE the overview
+            // card — the in-ledger surface for iCloud-signed-out / quota /
+            // error / photos-pending. It self-hides when there is nothing
+            // to say (see its own doc comment). Every ledger is a local
+            // one now, so the banner is unconditional.
+            LocalLedgerSyncBanner(onOpen: { isShowingSyncDiagnostics = true })
             // The overview card rides directly under the month header:
             // the stats block (expense hero + income/net) is its top
-            // section and renders for EVERY reader — guests included,
-            // who read the placeholder states exactly like the old
-            // standalone stats card. The budget sections render from the
-            // report payloads, which a guest never fetches (the report
-            // endpoints 403 them) — but the report store's creation seed
-            // can still hand their store a previous ledger's record, and
-            // their task returns before any fetch could correct it, so
-            // the guest gate nils the budget inputs here (the stale-card
-            // guard, moved inside the merged card's parameters).
+            // section, the budget sections render from the report
+            // payloads.
             OverviewCardView(
                 statsTotals: statsStore.overview?.month,
                 statsExpenseAction: { openStatDetail(kind: .expense) },
                 statsIncomeAction: { openStatDetail(kind: .income) },
-                month: ledger.isGuest ? nil : store.budget?.month,
-                categoryBudget: ledger.isGuest ? nil : store.categoryBudget,
+                month: store.budget?.month,
+                categoryBudget: store.categoryBudget,
                 currency: ledger.currency,
                 isMonthDetailPresented: $isShowingMonthBudgetDetail,
                 isCategoryDetailPresented: $isShowingCategoryDetail
             )
             // The today/week/year card — anchored to NOW, not a month
-            // stepper. Each row drills into the period's journal. Guests
-            // never see it: the daily-summary endpoint 403s them.
-            if !ledger.isGuest {
-                RangeTotalsCard(
-                    store: rangeStore,
-                    currency: ledger.currency,
-                    locale: locale,
-                    todayAction: {
-                        openStatDetail(JournalDrillDown(kind: nil), day: .now)
-                    },
-                    weekAction: {
-                        openStatDetail(
-                            JournalDrillDown(kind: nil),
-                            windowOverride: RangeTotalsMath.weekWindow(
-                                for: .now, calendar: .current
-                            )
+            // stepper. Each row drills into the period's journal.
+            RangeTotalsCard(
+                store: rangeStore,
+                currency: ledger.currency,
+                locale: locale,
+                todayAction: {
+                    openStatDetail(JournalDrillDown(kind: nil), day: .now)
+                },
+                weekAction: {
+                    openStatDetail(
+                        JournalDrillDown(kind: nil),
+                        windowOverride: RangeTotalsMath.weekWindow(
+                            for: .now, calendar: .current
                         )
-                    },
-                    yearAction: {
-                        openStatDetail(
-                            JournalDrillDown(kind: nil),
-                            windowOverride: RangeTotalsMath.yearWindow(
-                                for: .now, calendar: .current
-                            )
+                    )
+                },
+                yearAction: {
+                    openStatDetail(
+                        JournalDrillDown(kind: nil),
+                        windowOverride: RangeTotalsMath.yearWindow(
+                            for: .now, calendar: .current
                         )
-                    }
-                )
-                // 2pt above the stack's own 10 — the user's 12pt pick for
-                // the overview→range pair, tighter than the 20pt rhythm.
-                .summaryCardGap(2)
-            }
+                    )
+                }
+            )
+            // 2pt above the stack's own 10 — the user's 12pt pick for
+            // the overview→range pair, tighter than the 20pt rhythm.
+            .summaryCardGap(2)
         }
         // The stats component's data mount — the overview block renders
         // inside the budget card above (rendersOverview: false), so this
@@ -762,8 +666,7 @@ struct DashboardView: View {
         // hangs OFF the stack in an overlay, never inside it: a zero-size
         // view still earns VStack spacing on both sides, which is exactly
         // the 30pt gap that crept between the two cards when this mount
-        // sat in the flow (2026-09-24). Guests pass isReportingEnabled:
-        // false — every report endpoint 403s them. The drills live on the
+        // sat in the flow (2026-09-24). The drills live on the
         // budget card now; the calendar stays on the month view page, the
         // trend/composition charts on the journal's chart page.
         .overlay {
@@ -771,7 +674,7 @@ struct DashboardView: View {
                 store: statsStore,
                 ledgerId: ledger.id,
                 currency: ledger.currency,
-                isReportingEnabled: !ledger.isGuest,
+                isReportingEnabled: true,
                 showsTrendAndComposition: false,
                 window: statsWindow,
                 // The header's live capture: the store's load key

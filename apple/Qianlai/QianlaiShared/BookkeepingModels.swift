@@ -68,22 +68,8 @@ enum AccountType: String, Codable, Hashable, CaseIterable {
 
 // MARK: - Ledger
 
-/// Where a ledger's data lives (ISSUE-141): the service's database reached
-/// through the cloud API, or the on-device GRDB store synced to the user's
-/// iCloud private database. Encoded as its rawValue so cached payloads and
-/// widget mirrors stay plain JSON strings.
-nonisolated enum LedgerStorage: String, Codable, Hashable, Sendable {
-    /// Server-backed ledger — the pre-local-ledger shape: multi-member,
-    /// share-capable, online-only.
-    case cloud
-    /// Local ledger — on-device first (offline read/write), mirrored to
-    /// iCloud private storage by CKSyncEngine. Never shared.
-    case local
-}
-
 nonisolated struct QianlaiLedger: Codable, Identifiable, Hashable {
     let id: String
-    let ownerId: String
     var name: String
     var description: String?
     var currency: String
@@ -91,60 +77,56 @@ nonisolated struct QianlaiLedger: Codable, Identifiable, Hashable {
     var isDefault: Bool
     var createdAt: Date
     var updatedAt: Date
-    var myRole: LedgerRole
-    var membersCount: Int
-    var shared: Bool
-    /// The ledger's storage class. Decodes as `.cloud` when absent (or
-    /// malformed) — every payload written before the field shipped, and
-    /// every cloud API response, describes a cloud ledger.
-    var storage: LedgerStorage = .cloud
 
     var isActive: Bool { status == "active" }
     var isArchived: Bool { status == "archived" }
 
-    /// Editors and owners may post entries / manage accounts on active
-    /// ledgers; guests post too — restricted server-side to expense records
-    /// inside their projects.
-    var canPost: Bool { LedgerPolicy.canPost(role: myRole, ledgerActive: isActive) }
-    /// True when the viewer is a project-scoped guest on this ledger: they
-    /// only see entries of their projects and record expenses against them.
-    var isGuest: Bool { LedgerPolicy.isGuest(myRole) }
-    /// Screenshot recognition posts through the same rights as quick entry,
-    /// but guests are excluded: their entries are project-pinned, which the
-    /// recognition prefill (no project surface) can't express yet.
-    var canRecognizeScreenshots: Bool { !isGuest && canPost }
-
-    /// Local ledgers are always the user's own (owner role, one member).
-    /// The local repository stamps these literally at creation; this helper
-    /// is the read-side accessor the capability gate routes on.
-    var isLocal: Bool { storage == .local }
+    /// Single-user semantics (local-only product line): every ledger is
+    /// owned by the install identity, so posting is allowed on any active
+    /// ledger. Kept as a named surface so call sites don't re-derive it.
+    var canPost: Bool { isActive }
 }
 
-/// The decode fallback lives in an extension so the memberwise initializer
-/// (every fixture and harness constructs ledgers with it) survives — an
-/// init declared inside the type body would suppress it. `nonisolated`
-/// because Decodable's synthesized-conformance domain is nonisolated (the
-/// struct is `nonisolated`); a MainActor-isolated init would cross the
-/// conformance into actor-isolated code.
+/// Compatibility carrier for the frozen `LocalStore/` tree: the ledger
+/// repository's row serializer still passes the cloud-era memberwise
+/// arguments (`.owner`, `.local` literals) whose types the local-only
+/// model dropped. The enum exists only to keep that call site compiling
+/// unchanged — the values carry no meaning anymore (single-user semantics
+/// imply them).
+nonisolated enum LedgerCompatToken {
+    case owner, editor, viewer, guest
+    case local, cloud
+}
+
 extension QianlaiLedger {
-    /// Custom decoding so `storage` can default: synthesized decoding would
-    /// throw on every pre-field payload (server responses, caches, widget
-    /// mirrors), and C1 pins the fallback to `.cloud`.
-    nonisolated init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(String.self, forKey: .id)
-        ownerId = try container.decode(String.self, forKey: .ownerId)
-        name = try container.decode(String.self, forKey: .name)
-        description = try container.decodeIfPresent(String.self, forKey: .description)
-        currency = try container.decode(String.self, forKey: .currency)
-        status = try container.decode(String.self, forKey: .status)
-        isDefault = try container.decode(Bool.self, forKey: .isDefault)
-        createdAt = try container.decode(Date.self, forKey: .createdAt)
-        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
-        myRole = try container.decode(LedgerRole.self, forKey: .myRole)
-        membersCount = try container.decode(Int.self, forKey: .membersCount)
-        shared = try container.decode(Bool.self, forKey: .shared)
-        storage = (try? container.decodeIfPresent(LedgerStorage.self, forKey: .storage)) ?? .cloud
+    /// The cloud-era memberwise shape, accepted and dropped. Lives in an
+    /// extension so the current memberwise initializer (every fixture and
+    /// harness constructs ledgers with it) survives alongside it.
+    nonisolated init(
+        id: String,
+        ownerId: String,
+        name: String,
+        description: String?,
+        currency: String,
+        status: String,
+        isDefault: Bool,
+        createdAt: Date,
+        updatedAt: Date,
+        myRole: LedgerCompatToken,
+        membersCount: Int,
+        shared: Bool,
+        storage: LedgerCompatToken
+    ) {
+        self.init(
+            id: id,
+            name: name,
+            description: description,
+            currency: currency,
+            status: status,
+            isDefault: isDefault,
+            createdAt: createdAt,
+            updatedAt: updatedAt
+        )
     }
 }
 
@@ -283,134 +265,9 @@ struct AccountTreeEntry: Identifiable, Hashable {
     }
 }
 
-/// Resolves the recognition prompt's category suggestion against a built
-/// tree (the `AccountTreeEntry.build` output). The model answers with a
-/// "/"-joined path from the top-level parent to the leaf, written in the
-/// stable keys the server's prompt lists — the permanent `code` for seeded
-/// accounts (their localized display name only exists client-side), the
-/// current name for user-created ones. Segment keys mirror the server's
-/// `accountRepository.listRecognitionCategoryPaths` (`code ?? name` there;
-/// matching either key here is a deliberate superset) — change the two
-/// contracts together. Each segment matches either key, so mixed chains
-/// and renames keep resolving; the bare leaf fallback still demands a
-/// unique leaf, because a bare leaf name alone is ambiguous across
-/// branches and the selectable range is leaves only.
-enum CategoryPathResolver {
-    nonisolated static func leafAccountId(
-        forSuggestion suggestion: String,
-        tree: [AccountTreeEntry]
-    ) -> String? {
-        let trimmed = suggestion.trimmingCharacters(in: .whitespacesAndNewlines)
-        let segments = trimmed
-            .split(separator: "/")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { !$0.isEmpty }
-        guard !segments.isEmpty else { return nil }
-
-        // Codes are camelCase ("redPacket") — lowercase both sides so the
-        // model's transcription case can't break the walk.
-        func matches(_ account: BookAccount, _ segment: String) -> Bool {
-            account.code?.lowercased() == segment
-                || account.name?.lowercased() == segment
-        }
-
-        // Top-level entries group under "" (nil parent).
-        let childrenByParent = Dictionary(grouping: tree) {
-            $0.account.parentId ?? ""
-        }
-        var scope = childrenByParent[""] ?? []
-        var matched: AccountTreeEntry?
-        var walkComplete = true
-        for segment in segments {
-            guard let hit = scope.first(where: { matches($0.account, segment) }) else {
-                walkComplete = false
-                break
-            }
-            matched = hit
-            scope = childrenByParent[hit.account.id] ?? []
-        }
-        if walkComplete, let matched, (childrenByParent[matched.account.id] ?? []).isEmpty {
-            return matched.account.id
-        }
-        // A bare leaf key without its path: acceptable only when exactly one
-        // leaf carries it — two 衣服 under different parents stay ambiguous
-        // on purpose. Reachable both when the walk landed on a parent and
-        // when it found no top-level match at all (a bare "meals" with the
-        // leaf nested under food).
-        if segments.count == 1 {
-            let leaves = tree.filter {
-                matches($0.account, segments[0])
-                    && (childrenByParent[$0.account.id] ?? []).isEmpty
-            }
-            if leaves.count == 1, let only = leaves.first {
-                return only.account.id
-            }
-        }
-        return nil
-    }
-}
-
-/// Seeds the AI-mode quick entry from a screenshot recognition — the pure
-/// mapping applied at presentation time. Foundation-only, `nonisolated`,
-/// and total (any recognition is accepted) so tests can pin the contract.
-enum RecognitionSeeding {
-    /// "income" reads as income; anything else (nil, unknown) reads as
-    /// expense — the recognition page's own mapping, kept verbatim.
-    nonisolated static func kind(from recognition: ScreenshotRecognition) -> QuickEntryKind {
-        recognition.kind == "income" ? .income : .expense
-    }
-
-    /// The memo prefill: the recognition's own memo, trimmed. (The
-    /// merchant used to be joined in with " · "; it seeds its own field
-    /// now — see `merchant(from:)`.)
-    nonisolated static func memo(from recognition: ScreenshotRecognition) -> String {
-        recognition.memo?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    }
-
-    /// The merchant seed for the draft's 商家 field: trimmed, blank
-    /// collapsing to nil so an absent merchant leaves the field empty
-    /// (blank clears on save, the same rule as the memo).
-    nonisolated static func merchant(from recognition: ScreenshotRecognition) -> String? {
-        guard
-            let trimmed = recognition.merchant?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-            !trimmed.isEmpty
-        else { return nil }
-        return trimmed
-    }
-
-    /// The AI's category suggestions resolved against the given tree: the
-    /// recommended path first, then the alternatives, de-duplicated with
-    /// order preserved. Suggestions that don't resolve (renamed, deleted,
-    /// path landing on a parent) drop out. Returns the tree's own entries
-    /// so callers never rebuild an id index just to render.
-    nonisolated static func suggestedCategoryEntries(
-        for recognition: ScreenshotRecognition,
-        tree: [AccountTreeEntry]
-    ) -> [AccountTreeEntry] {
-        let byId = Dictionary(
-            tree.map { ($0.account.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        var seen = Set<String>()
-        var entries: [AccountTreeEntry] = []
-        for name in [recognition.categoryName] + recognition.categorySuggestions {
-            guard let name,
-                  let id = CategoryPathResolver.leafAccountId(forSuggestion: name, tree: tree),
-                  seen.insert(id).inserted,
-                  let entry = byId[id]
-            else { continue }
-            entries.append(entry)
-        }
-        return entries
-    }
-}
-
 /// The quick-entry default category: the derivation run once per sheet
 /// open / kind round-trip. Foundation-only, `nonisolated`, and total (any
-/// recents/tree pair is accepted) so tests can pin the contract — same
-/// shape as `RecognitionSeeding` above.
+/// recents/tree pair is accepted) so tests can pin the contract.
 enum RecentCategoryDefault {
     /// The prefill, in order: the first recent id that is still a leaf of
     /// the built tree (posted recents that were since deleted, archived,
@@ -744,7 +601,7 @@ extension [JournalEntry] {
     }
 }
 
-// MARK: - Members & share codes
+// MARK: - Members
 
 struct LedgerMember: Codable, Identifiable, Hashable {
     let id: String
@@ -764,21 +621,6 @@ struct LedgerMember: Codable, Identifiable, Hashable {
     var isVirtual: Bool {
         user?.isVirtual ?? false
     }
-}
-
-/// A freshly minted invite. The `code` is a short-lived signed token —
-/// nothing is stored server-side, so it cannot be listed or revoked; it
-/// simply expires (`expiresAt`).
-struct ShareCode: Codable, Hashable, Identifiable {
-    let ledgerId: String
-    let code: String
-    var role: LedgerRole
-    /// Set = project-scoped invite (grants guest access to that project).
-    var projectId: String?
-    var expiresAt: Date?
-    var createdAt: Date
-
-    var id: String { code }
 }
 
 // MARK: - Projects
@@ -1324,14 +1166,6 @@ nonisolated enum BudgetMath {
 
 // MARK: - Response wrappers
 
-struct LedgersResponse: Codable {
-    var ledgers: [QianlaiLedger]
-}
-
-struct AccountsResponse: Codable {
-    var accounts: [BookAccount]
-}
-
 struct EntriesResponse: Codable {
     var entries: [JournalEntry]
     var total: Int
@@ -1439,182 +1273,6 @@ extension CategoryAmountRow {
     }
 }
 
-struct MembersResponse: Codable {
-    var members: [LedgerMember]
-}
-
-struct ProjectsResponse: Codable {
-    var projects: [QianlaiProject]
-}
-
-struct RealAccountsResponse: Codable {
-    var realAccounts: [RealAccount]
-    var totals: RealAccountTotals
-}
-
-struct RedeemShareCodeResponse: Codable {
-    var ledgerId: String
-    var role: LedgerRole
-    /// Set when the code was a project invite.
-    var projectId: String?
-}
-
-struct SetBalanceResponse: Codable {
-    var adjusted: Bool
-    var entry: JournalEntry?
-}
-
-struct UploadAvatarResponse: Codable {
-    var url: String
-    var attachmentId: String
-}
-
-/// AI extraction of one transaction from a payment screenshot — a prefill
-/// payload only; nothing posts until the user confirms the draft. Server
-/// mirror: recognize.service.ts `screenshotRecognitionSchema`.
-struct ScreenshotRecognition: Codable {
-    var recognized: Bool
-    /// "expense" | "income"; anything else reads as expense.
-    var kind: String?
-    var amount: Double?
-    var amountAlternatives: [Double]?
-    /// Local wall-clock time without an offset, ISO 8601.
-    var occurredAt: String?
-    var merchant: String?
-    var memo: String?
-    var categoryName: String?
-    var categoryAlternatives: [String]?
-    /// "high" | "medium" | "low".
-    var confidence: String?
-
-    var amountSuggestions: [Double] { amountAlternatives ?? [] }
-    nonisolated var categorySuggestions: [String] { categoryAlternatives ?? [] }
-
-    /// The model squinted: show the double-check hint.
-    var isLowConfidence: Bool { confidence == "low" }
-
-    /// The screenshot's wall-clock time parsed in the device's timezone —
-    /// the model emits local time without an offset by contract.
-    var occurredDate: Date? {
-        guard let occurredAt else { return nil }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
-        formatter.timeZone = .current
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        return formatter.date(from: occurredAt)
-    }
-}
-
-// MARK: - Request bodies
-
-struct CreateLedgerBody: Encodable {
-    var name: String
-    var description: String?
-    var currency: String?
-    var seedStarterAccounts: Bool?
-}
-
-/// Manual encoding: `description` must be able to travel as JSON null (to
-/// clear) versus being omitted (untouched).
-struct UpdateLedgerBody: Encodable {
-    var name: String?
-    var description: String?
-    var clearDescription: Bool
-    var currency: String?
-    var status: String?
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encodeIfPresent(name, forKey: .name)
-        if clearDescription {
-            try container.encodeNil(forKey: .description)
-        } else {
-            try container.encodeIfPresent(description, forKey: .description)
-        }
-        try container.encodeIfPresent(currency, forKey: .currency)
-        try container.encodeIfPresent(status, forKey: .status)
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case name
-        case description
-        case currency
-        case status
-    }
-}
-
-/// Manual encoding: `realAccountId` must be able to travel as JSON null (to
-/// unlink) versus being omitted (untouched).
-struct CreateAccountBody: Encodable {
-    var name: String
-    var type: AccountType
-    var parentId: String?
-    var icon: String?
-    var meta: [String: JSONValue]?
-    var realAccountId: String?
-    var linkRealAccount: Bool
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(name, forKey: .name)
-        try container.encode(type, forKey: .type)
-        try container.encodeIfPresent(parentId, forKey: .parentId)
-        try container.encodeIfPresent(icon, forKey: .icon)
-        try container.encodeIfPresent(meta, forKey: .meta)
-        if linkRealAccount {
-            if let realAccountId {
-                try container.encode(realAccountId, forKey: .realAccountId)
-            } else {
-                try container.encodeNil(forKey: .realAccountId)
-            }
-        }
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case name
-        case type
-        case parentId
-        case icon
-        case meta
-        case realAccountId
-    }
-}
-
-/// Manual encoding: `icon` is omitted when nil (untouched — `archiveToggle`
-/// relies on omission); the account form always sends it explicitly since
-/// icons are mandatory in the UI.
-struct UpdateAccountBody: Encodable {
-    var name: String?
-    var icon: String?
-    var meta: [String: JSONValue]?
-    var status: String?
-    var realAccountId: String?
-    var linkRealAccount: Bool
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encodeIfPresent(name, forKey: .name)
-        try container.encodeIfPresent(icon, forKey: .icon)
-        try container.encodeIfPresent(meta, forKey: .meta)
-        try container.encodeIfPresent(status, forKey: .status)
-        if linkRealAccount {
-            if let realAccountId {
-                try container.encode(realAccountId, forKey: .realAccountId)
-            } else {
-                try container.encodeNil(forKey: .realAccountId)
-            }
-        }
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case name
-        case icon
-        case meta
-        case status
-        case realAccountId
-    }
-}
-
 /// The server's schema requires the `parentId` KEY on every item (root
 /// accounts send explicit null) — the synthesized Encodable would omit nil
 /// via encodeIfPresent and fail validation, so null is encoded by hand.
@@ -1645,59 +1303,6 @@ struct ReorderAccountsBody: Encodable {
     var items: [ReorderAccountItem]
 }
 
-struct SetBalanceBody: Encodable {
-    var balance: Double
-    var date: String?
-    var memo: String?
-}
-
-struct JournalLineInput: Encodable {
-    /// Omitted or nil defers to the ledger's default pocket for this line's
-    /// side (defaultCredit pays, defaultDebit receives).
-    var accountId: String?
-    var debit: Double
-    var credit: Double
-    var memo: String?
-}
-
-/// The entry's location field on the wire. Three states the API
-/// distinguishes: omitted (edit keeps the stored place), explicit `null`
-/// (strips it), or an object (replaces it).
-enum EntryLocationPayload: Encodable {
-    case clear
-    case capture(EntryLocationBody)
-
-    func encode(to encoder: any Encoder) throws {
-        var container = encoder.singleValueContainer()
-        switch self {
-        case .clear: try container.encodeNil()
-        case .capture(let location): try container.encode(location)
-        }
-    }
-}
-
-/// The entry's merchant field on the wire. Three states the API
-/// distinguishes: omitted (edit keeps the stored merchant), explicit
-/// `null` (strips it), or a string (replaces it) — the location payload's
-/// contract, one column simpler.
-enum EntryMerchantPayload: Encodable {
-    case clear
-    case capture(String)
-
-    func encode(to encoder: any Encoder) throws {
-        var container = encoder.singleValueContainer()
-        switch self {
-        case .clear: try container.encodeNil()
-        case .capture(let merchant): try container.encode(merchant)
-        }
-    }
-}
-
-/// The entry's photo receipts on the wire. Three states the API
-/// distinguishes: omitted (edit keeps the stored receipts), explicit
-/// `null` (strips them all), or an id array (the exact final set — staged
-/// upload ids get claimed onto the entry, ids missing from the array have
-/// their receipts deleted).
 enum EntryAttachmentsPayload: Encodable {
     case clear
     case set([String])
@@ -1717,48 +1322,6 @@ enum EntryAttachmentsPayload: Encodable {
 struct EntryAttachmentUploadResponse: Codable {
     var attachmentId: String
     var url: String
-}
-
-/// Response of `POST /api/attachment/{id}/sign` — a time-limited url for
-/// a private attachment's bytes.
-struct SignedAttachmentURL: Codable {
-    var url: String
-    var expiresAt: Date
-}
-
-struct CreateEntryBody: Encodable {
-    var date: Date
-    var memo: String?
-    var lines: [JournalLineInput]
-    /// The users this entry concerns — keyed by userId, so the split set
-    /// survives a participant leaving the ledger.
-    var participantUserIds: [String]?
-    /// Who actually fronted the money — a ledger member id. The recorder is
-    /// not always the payer. nil omits the field: the server defaults to
-    /// the recorder on create and keeps the current payer on edit.
-    var paidByUserId: String?
-    /// Project assignment; guests must target one of their projects.
-    var projectId: String?
-    /// nil counts in the ledger (server default); false opts out. Pure user
-    /// intent — unrelated to `guestCreated`, which only records that the
-    /// creator was a guest and never excludes anything.
-    var countsInLedger: Bool?
-    /// Budget intent (the "不计入日常预算" toggle): true feeds the ledger's
-    /// excluded-from-budget pool instead of the monthly discretionary spend.
-    /// nil omits the field: server default false on create, keep-on-omit on
-    /// edit (an edit form that doesn't surface the toggle can't strip it).
-    var excludedFromBudget: Bool?
-    /// nil omits the field: no location on create, keep-on-edit.
-    var location: EntryLocationPayload? = nil
-    /// The entry's merchant (商家). Unlike the location it is inline-edited
-    /// text, so the draft always sends an explicit value — `nil` (omitted,
-    /// keep-on-edit) only exists for clients that don't know the field.
-    var merchant: EntryMerchantPayload? = nil
-    /// Photo receipts. The edit form always sends an explicit value — the
-    /// final claimed set, or a clear when every receipt was removed — so
-    /// `nil` (omitted, keep-on-edit) only exists for clients that don't
-    /// know the field.
-    var attachments: EntryAttachmentsPayload? = nil
 }
 
 /// One-click income/expense/transfer scenario the user picks in the quick
@@ -2062,30 +1625,6 @@ struct QuickEntryDraft: Equatable {
         if !ids.isEmpty { return .set(ids) }
         return isEditingExisting ? .clear : nil
     }
-
-    var body: CreateEntryBody {
-        let trimmedMerchant = merchant.trimmingCharacters(in: .whitespacesAndNewlines)
-        return CreateEntryBody(
-            date: date,
-            memo: memo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? nil
-                : memo.trimmingCharacters(in: .whitespacesAndNewlines),
-            lines: [
-                JournalLineInput(accountId: debitAccountId, debit: amount, credit: 0, memo: nil),
-                JournalLineInput(accountId: creditAccountId, debit: 0, credit: amount, memo: nil),
-            ],
-            participantUserIds: participants.isEmpty ? nil : Array(participants).sorted(),
-            paidByUserId: paidByUserId,
-            projectId: projectId,
-            countsInLedger: countsInLedger,
-            excludedFromBudget: excludedFromBudget,
-            location: location.map(EntryLocationPayload.capture)
-                ?? (isLocationCleared ? .clear : nil),
-            merchant: trimmedMerchant.isEmpty
-                ? EntryMerchantPayload.clear : .capture(trimmedMerchant),
-            attachments: attachmentsPayload
-        )
-    }
 }
 
 extension QuickEntryDraft {
@@ -2135,65 +1674,4 @@ extension QuickEntryDraft {
             isEditingExisting: true
         )
     }
-}
-
-struct CreateShareCodeBody: Encodable {
-    var role: LedgerRole
-    /// Set = project invite (role is forced to .guest server-side).
-    var projectId: String?
-}
-
-struct RedeemCodeBody: Encodable {
-    var code: String
-}
-
-struct UpdateMemberRoleBody: Encodable {
-    var role: LedgerRole
-}
-
-/// Rename is only accepted for virtual members; real users own their
-/// account names.
-struct RenameMemberBody: Encodable {
-    var name: String
-}
-
-struct CreateVirtualMemberBody: Encodable {
-    var name: String
-}
-
-struct TransferOwnershipBody: Encodable {
-    var userId: String
-}
-
-struct CreateRealAccountBody: Encodable {
-    var name: String
-    var type: AccountType
-    var icon: String?
-    var meta: [String: JSONValue]?
-}
-
-struct UpdateRealAccountBody: Encodable {
-    var name: String?
-    var status: String?
-    var icon: String?
-    var meta: [String: JSONValue]?
-}
-
-struct CreateTokenBody: Encodable {
-    var name: String
-    var scopes: [String]
-    var expiresAt: Date?
-}
-
-struct ToggleTokenBody: Encodable {
-    var enabled: Bool
-}
-
-struct ChangePasswordBody: Encodable {
-    var currentPassword: String
-    var newPassword: String
-}
-
-struct UpdateUserBody: Encodable {
-    var name: String
 }

@@ -321,7 +321,7 @@ final class CloudSyncTests: XCTestCase {
         }
         let landed = try await ledgerRepository.ledger(id: "remote-1")
         XCTAssertEqual(landed?.name, "另一台的账本")
-        XCTAssertEqual(landed?.storage, .local)
+        XCTAssertTrue(landed?.canPost ?? false)
     }
 }
 

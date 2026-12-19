@@ -152,15 +152,13 @@ extension JournalStore {
 @MainActor
 @Observable
 final class StatsStore {
-    let client = APIClient.shared
 
     /// The window overview — the stat block's totals. nil renders the
     /// placeholders; a failed fetch keeps the previous window's figures.
     private(set) var overview: Dashboard?
 
     /// The trend/calendar cards' per-day series; nil keeps those cards
-    /// hidden (the same data gate that hides them for guests, who never
-    /// fetch — every report endpoint 403s them).
+    /// hidden.
     private(set) var daily: [DayIncomeExpense]?
 
     /// The composition card's per-category totals; nil keeps it hidden.
@@ -392,102 +390,72 @@ final class StatsStore {
             }
     }
 
-    /// The three fetches' shared shape. The window pairs and the caller's
-    /// filters + numerator come from `baseQueryPairs` — the one place a
-    /// stats query's scope is shaped (ReportPaths owns the range, so a
-    /// payload can never silently lose it again — a dropped pair once
-    /// shipped the composition card as all-time totals) — then the
-    /// endpoint is requested, the result dropped when a newer load has
-    /// re-aimed the store or the task was cancelled, published, and the
-    /// previous payload kept on failure (the next reload retries).
-    /// `publish` runs on the store's actor only after the staleness guard.
+    /// The three fetches' shared shape: the local aggregation serves the
+    /// payload — same window bounds, same filter axes, same numerator
+    /// rule (the stats speak the activity set, includeExcluded=false) —
+    /// the result dropped when a newer load has re-aimed the store or the
+    /// task was cancelled, published, and the previous payload kept on
+    /// failure (the next reload retries). `publish` runs on the store's
+    /// actor only after the staleness guard.
     private func fetch<P: Decodable>(
         _ endpoint: String,
         ledgerId: String,
         window: MonthWindow,
         filters: StatsFilters?,
-        query: [(String, String?)] = [],
         publish: (P) -> Void
     ) async {
-        // Local-ledger branch (C3): the three stats payloads served from
-        // the local aggregation — same window pairs, same filter axes,
-        // same numerator rule. The stats endpoints speak the activity set
-        // (includeExcluded=false, the server's route default).
-        if LocalStoreGateway.shared.isLocal(ledgerId),
-           let reportRepository = LocalStoreGateway.shared.reportRepository {
-            var local = LocalJournalFilter()
-            local.from = window.from
-            local.to = AppDates.localEndOfDay(window.to)
-            local.includeExcluded = false
-            if let filters {
-                local.participantUserId = filters.participantUserId
-                local.projectId = filters.projectId
-                local.accountId = filters.accountId
-                local.parentAccountId = filters.parentAccountId
-                local.kind = filters.kind
-                local.budgetExcluded = filters.budgetExcluded
-                local.countsInLedger = filters.notCountedOnly == true ? false : nil
-            }
-            let shareMode: LocalReportShareMode = (filters?.shareMode ?? .members) == .line ? .line : .members
-            do {
-                let payload: P
-                switch endpoint {
-                case "dashboard":
-                    guard let dashboard = try await reportRepository.dashboard(
-                        ledgerId: ledgerId,
-                        from: window.from,
-                        to: window.to,
-                        filter: local,
-                        shareMode: shareMode,
-                        viewerUserId: LocalIdentity.userId
-                    ) as? P else { return }
-                    payload = dashboard
-                case "daily-summary":
-                    let days = try await reportRepository.dailySummary(
-                        ledgerId: ledgerId,
-                        filter: local,
-                        shareMode: shareMode,
-                        tzOffsetMinutes: AppDates.localTzOffsetMinutes
-                    )
-                    guard let response = DailySummaryResponse(days: days) as? P else { return }
-                    payload = response
-                case "category-summary":
-                    let summary = try await reportRepository.categorySummary(
-                        ledgerId: ledgerId,
-                        filter: local,
-                        shareMode: shareMode
-                    )
-                    guard let response = summary as? P else { return }
-                    payload = response
-                default:
-                    return
-                }
-                guard
-                    self.ledgerId == ledgerId,
-                    self.window == window,
-                    self.filters == filters,
-                    !Task.isCancelled
-                else { return }
-                publish(payload)
-            } catch {
-                // Keep the previous window's payload; the next reload retries.
-            }
-            return
+        guard let reportRepository = LocalStoreGateway.shared.reportRepository else { return }
+        var local = LocalJournalFilter()
+        local.from = window.from
+        local.to = AppDates.localEndOfDay(window.to)
+        local.includeExcluded = false
+        if let filters {
+            local.participantUserId = filters.participantUserId
+            local.projectId = filters.projectId
+            local.accountId = filters.accountId
+            local.parentAccountId = filters.parentAccountId
+            local.kind = filters.kind
+            local.budgetExcluded = filters.budgetExcluded
+            local.countsInLedger = filters.notCountedOnly == true ? false : nil
         }
-        let path = "bookkeeping/ledgers/\(ledgerId)/reports/\(endpoint)"
-            + ApiQuery.build(
-                Self.baseQueryPairs(window: window, filters: filters) + query
-            )
+        let shareMode: LocalReportShareMode = (filters?.shareMode ?? .members) == .line ? .line : .members
         do {
-            let payload: P = try await client.request("GET", path)
-            // Both aim fields gate the publish — a ledger switch aimed at
-            // an identical window must drop the old ledger's in-flight
-            // response, or the doc's stale-data promise below is a lie.
+            let payload: P
+            switch endpoint {
+            case "dashboard":
+                guard let dashboard = try await reportRepository.dashboard(
+                    ledgerId: ledgerId,
+                    from: window.from,
+                    to: window.to,
+                    filter: local,
+                    shareMode: shareMode,
+                    viewerUserId: LocalIdentity.userId
+                ) as? P else { return }
+                payload = dashboard
+            case "daily-summary":
+                let days = try await reportRepository.dailySummary(
+                    ledgerId: ledgerId,
+                    filter: local,
+                    shareMode: shareMode,
+                    tzOffsetMinutes: AppDates.localTzOffsetMinutes
+                )
+                guard let response = DailySummaryResponse(days: days) as? P else { return }
+                payload = response
+            case "category-summary":
+                let summary = try await reportRepository.categorySummary(
+                    ledgerId: ledgerId,
+                    filter: local,
+                    shareMode: shareMode
+                )
+                guard let response = summary as? P else { return }
+                payload = response
+            default:
+                return
+            }
             // All three aim fields gate the publish: a ledger switch, a
-            // window step, or a filter flip must drop an in-flight
-            // response shaped for the old aim — same-window/different-
-            // filters is a real toggle race (RangeTotalsStore guards the
-            // same way).
+            // window step, or a filter flip must drop a stale response
+            // shaped for the old aim — same-window/different-filters is a
+            // real toggle race (RangeTotalsStore guards the same way).
             guard
                 self.ledgerId == ledgerId,
                 self.window == window,
@@ -498,23 +466,6 @@ final class StatsStore {
         } catch {
             // Keep the previous window's payload; the next reload retries.
         }
-    }
-
-    /// The wire pairs every stats request carries beside its endpoint
-    /// extras: the window, then the caller's filters and numerator. The
-    /// unfiltered shape is the shipped one — window + `shareMode=members`
-    /// — with one deliberate delta: the overview fetch now also declares
-    /// its numerator (the server's default anyway, matching the
-    /// every-caller-declares convention), so the daily/category requests
-    /// are the byte-identical ones. Pure and nonisolated for tests.
-    nonisolated static func baseQueryPairs(
-        window: MonthWindow, filters: StatsFilters?
-    ) -> [(String, String?)] {
-        ReportPaths.windowPairs(window)
-            + [
-                ("shareMode", (filters?.shareMode ?? .members).rawValue)
-            ]
-            + (filters?.queryPairs ?? [])
     }
 
     /// The overview fetch. On success the widget snapshot duty runs (see
@@ -539,21 +490,6 @@ final class StatsStore {
         }
     }
 
-    /// The daily-summary GET path for one window — the one composition
-    /// of the endpoint, the window/filters pairs, and the day bucketing.
-    /// `loadDaily` fetches the same shape through `fetch`'s parameter-
-    /// ization; the dashboard's range card store reuses this builder
-    /// rather than re-deriving it.
-    nonisolated static func dailySummaryPath(
-        ledgerId: String, window: MonthWindow, filters: StatsFilters?
-    ) -> String {
-        "bookkeeping/ledgers/\(ledgerId)/reports/daily-summary"
-            + ApiQuery.build(
-                baseQueryPairs(window: window, filters: filters)
-                    + [("tzOffsetMinutes", String(AppDates.localTzOffsetMinutes))]
-            )
-    }
-
     /// The daily-summary fetch — the trend card's numerator, matching the
     /// stat block; `tzOffsetMinutes` is the day bucketing.
     private func loadDaily(
@@ -561,10 +497,7 @@ final class StatsStore {
     ) async {
         await fetch(
             "daily-summary", ledgerId: ledgerId, window: window,
-            filters: filters,
-            query: [
-                ("tzOffsetMinutes", String(AppDates.localTzOffsetMinutes)),
-            ]
+            filters: filters
         ) { (response: DailySummaryResponse) in
             daily = response.days
             mergeIntoCache(

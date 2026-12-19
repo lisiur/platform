@@ -11,29 +11,6 @@ import SwiftUI
 /// and a single amount — the draft expands into the balanced two-line double
 /// entry the API expects. Pass an `entry` to edit it instead: every field is
 /// prefilled and saving issues a full replace of the entry.
-/// The parsed query items of a bound widget's deep link
-/// (`qianlai://quick-entry?ledger=…&project=…&category=…&kind=…`), before
-/// the ledger is resolved against the loaded ledger list.
-struct QuickEntryPreset: Equatable {
-    var ledgerId: String
-    var projectId: String?
-    var categoryId: String?
-    var kind: QuickEntryKind?
-
-    init?(url: URL) {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
-        var items: [String: String] = [:]
-        for item in components.queryItems ?? [] where item.value != nil {
-            items[item.name] = item.value
-        }
-        guard let ledgerId = items["ledger"], !ledgerId.isEmpty else { return nil }
-        self.ledgerId = ledgerId
-        projectId = items["project"]
-        categoryId = items["category"]
-        kind = items["kind"].flatMap(QuickEntryKind.init(rawValue:))
-    }
-}
-
 /// A bound widget's recording target: its own ledger (never the app's
 /// active one) plus optional project/category/kind prefill, parsed from the
 /// deep link and resolved against the loaded ledger list. The sheet reads
@@ -82,7 +59,6 @@ struct QuickEntryView: View {
     @Environment(ToastCenter.self) private var toast
     @Environment(JournalStore.self) private var journalStore
     @Environment(ReportStore.self) private var reportStore
-    @Environment(AuthManager.self) private var auth
     @Environment(BackgroundSettings.self) private var backgroundSettings
     /// In-app language override for date formatting (`quickTimeValue`).
     @Environment(\.locale) private var locale
@@ -192,35 +168,14 @@ struct QuickEntryView: View {
     /// toggle outranks the excluded-category rule). Editing an entry starts
     /// true so its stored flag survives a category re-pick.
     @State private var didTouchBudgetToggle = false
-    /// The screenshot recognition the sheet opened with, if any — the
-    /// AI-mode seed. Its suggested amounts drive the amount pad and its
-    /// suggested categories the grid, until the user falls back to the
-    /// full surfaces (全部 / 手动编辑, both one-way).
-    private let recognitionSeed: ScreenshotRecognition?
-    /// AI-mode grid state: false renders the suggestion subset plus the
-    /// 全部 chip, true the regular full grid (More/manage chips and the
-    /// recents row included).
-    @State private var showsAllCategories = false
-    /// AI-mode pad state: false renders the suggestion pad, true the
-    /// regular numeric keypad (one-way fallback).
-    @State private var usesManualKeypad = false
-    /// The suggested amount currently loaded into the engine — the AI
-    /// pad's highlighted key. Starts at the recognition's own amount.
-    @State private var selectedSuggestedAmount: Double?
-
     /// Editing seeds every field from the entry; creating starts blank,
-    /// optionally prefilled from the bound widget's binding — or from a
-    /// recognized screenshot, which also sets the kind, the time, the
-    /// merchant, the memo, and the amount, and rides its screenshot in as
-    /// the entry's receipt attachment.
+    /// optionally prefilled from the sheet binding's target ledger.
     init(
         entry: JournalEntry? = nil,
-        binding: QuickEntryBinding? = nil,
-        recognition: RecognizedScreenshot? = nil
+        binding: QuickEntryBinding? = nil
     ) {
         editedEntry = entry
         self.binding = binding
-        recognitionSeed = recognition?.recognition
         var seed = entry.map { QuickEntryDraft(entry: $0) } ?? QuickEntryDraft()
         if let binding {
             if let kind = binding.kind {
@@ -231,36 +186,14 @@ struct QuickEntryView: View {
             }
             if let projectId = binding.projectId { seed.projectId = projectId }
         }
-        if let recognized = recognition?.recognition {
-            seed.kind = RecognitionSeeding.kind(from: recognized)
-            seed.date = recognized.occurredDate ?? seed.date
-            seed.memo = RecognitionSeeding.memo(from: recognized)
-            seed.merchant = RecognitionSeeding.merchant(from: recognized) ?? ""
-        }
-        if let receiptImageData = recognition?.imageData {
-            // Every successful recognition brings its screenshot in as the
-            // entry's receipt — already at final upload bytes (the
-            // recognition view compressed it), so the sheet's removal and
-            // the save-time upload treat it like any picked photo.
-            seed.attachments = [.local(data: receiptImageData)]
-        }
         _draft = State(initialValue: seed)
         // An edit seeds the toggle from the entry's stored budget flag and
         // must keep it across category re-picks — the stored result only
         // moves when the user flips the switch themselves.
         _didTouchBudgetToggle = State(initialValue: entry != nil)
         // No grouping separator so post()'s Double parsing round-trips.
-        // The AI seed starts at the recognized amount; nothing to type.
-        let engineSeed: String
-        if let entry {
-            engineSeed = String(format: "%.2f", entry.amount)
-        } else if let amount = recognition?.recognition.amount {
-            engineSeed = String(format: "%.2f", amount)
-        } else {
-            engineSeed = ""
-        }
+        let engineSeed = entry.map { String(format: "%.2f", $0.amount) } ?? ""
         _engine = State(initialValue: CalculatorEngine(initialText: engineSeed))
-        _selectedSuggestedAmount = State(initialValue: recognition?.recognition.amount)
     }
 
     @State private var accountStore = AccountStore()
@@ -273,13 +206,6 @@ struct QuickEntryView: View {
     /// Source of the per-scope chip arrangement (`applyPreferenceLayout`).
     @Environment(PreferenceStore.self) private var preferenceStore
 
-    /// Whether the viewer is a guest on this ledger — restricts to expense
-    /// entries inside their projects (kind picker and pay-side account row
-    /// are hidden, project assignment is mandatory).
-    private var isGuest: Bool {
-        ledger?.isGuest ?? false
-    }
-
     /// Projects of the recording ledger, from the app-level per-ledger
     /// cache — kept warm by the ledger switcher's own load (bound sheets
     /// fill it via the cache-only prefetch).
@@ -288,11 +214,11 @@ struct QuickEntryView: View {
         return appProjectStore.projects(for: ledger.id)
     }
 
-    /// The target picker's options: active projects only — the server
-    /// refuses every post into an archived one. An edit form whose entry
-    /// still lives in an archived project appends it so the Picker can
-    /// display the current selection instead of rendering blank; keeping
-    /// it selected fails the save with the server's archived message.
+    /// The target picker's options: active projects only — every write
+    /// into an archived one is refused. An edit form whose entry still
+    /// lives in an archived project appends it so the Picker can display
+    /// the current selection instead of rendering blank; keeping it
+    /// selected fails the save with the archived message.
     private var projectPickerOptions: [QianlaiProject] {
         var options = ledgerProjects.filter(\.isActive)
         if let projectId = draft.projectId,
@@ -303,30 +229,19 @@ struct QuickEntryView: View {
         return options
     }
 
-    /// The project the draft targets when the switcher scope names none:
-    /// the guest auto-pin on a ledger whose projects have all archived.
-    /// The pin itself is kept deliberately — the payload names the archived
-    /// project, so the server's rejection stays accurate.
-    private var guestPinnedProject: QianlaiProject? {
-        guard let projectId = draft.projectId else { return nil }
-        return ledgerProjects.first(where: { $0.id == projectId })
-    }
-
     /// The project currently claiming scope in the ledger switcher — an
-    /// explicit selection for any role, the auto-picked first project for
-    /// guests. Non-nil fixes new entries to it in place of the picker.
-    /// Bound sheets never follow the global scope: their project is the
-    /// binding's.
+    /// explicit selection. Non-nil fixes new entries to it in place of the
+    /// picker. Bound sheets never follow the global scope: their project
+    /// is the binding's.
     private var scopedProject: QianlaiProject? {
         guard binding == nil, let ledger = ledger else { return nil }
-        return appProjectStore.scopedProject(in: ledger.id, isGuestLedger: ledger.isGuest)
+        return appProjectStore.scopedProject(in: ledger.id)
     }
 
-    /// Who can be tagged on this entry. When the entry targets a project
-    /// (mandatory for guests), that project's whole membership is eligible —
-    /// including project outsiders, whose only membership is the project
-    /// row and who hold no ledger-roster entry. Personal entries fall back
-    /// to the whole ledger roster.
+    /// Who can be tagged on this entry. When the entry targets a project,
+    /// that project's whole membership is eligible — including project
+    /// people, whose only membership is the project row. Personal entries
+    /// fall back to the ledger roster (the install identity alone).
     private var participantCandidates: [EntryPerson] {
         if let projectId = draft.projectId,
            let project = ledgerProjects.first(where: { $0.id == projectId }) {
@@ -384,10 +299,10 @@ struct QuickEntryView: View {
         var id: String { rawValue }
     }
 
-    /// The effective payer id: the draft's stored pick, else the signed-in
-    /// user — the server records the recorder for a nil payer.
+    /// The effective payer id: the draft's stored pick, else the install
+    /// identity — the recorder is the default payer for a nil value.
     private var effectivePaidById: String? {
-        draft.paidByUserId ?? auth.currentUser?.id
+        draft.paidByUserId ?? LocalIdentity.userId
     }
 
     /// Whether a payer can be picked at all — a candidate exists, or the
@@ -408,69 +323,42 @@ struct QuickEntryView: View {
     }
 
     /// The payer options shared by both picker surfaces: every candidate
-    /// member plus the entry's historical payer when editing. Each option
-    /// carries an avatar icon — menu items draw `Image` values only, so
-    /// `MenuAvatarImage` rasterizes it (the warm-cache photo, else the
-    /// initial circle).
+    /// person plus the entry's historical payer when editing.
     @ViewBuilder
     private var paidByOptions: some View {
         ForEach(payerCandidates) { member in
-            Label {
-                Text(member.displayName)
-            } icon: {
-                Image(platformImage: MenuAvatarImage.image(
-                    url: ProfileStore.absoluteAvatarURL(member.avatar, baseURL: auth.apiBaseURL),
-                    initial: member.avatarInitial
-                ))
-            }
-            .tag(member.userId)
+            Text(member.displayName).tag(member.userId)
         }
         if let historicalPayer {
-            Label {
-                Text(historicalPayer.label)
-            } icon: {
-                Image(platformImage: MenuAvatarImage.image(url: nil, initial: historicalPayer.initial))
-            }
-            .tag(historicalPayer.id)
+            Text(historicalPayer.label).tag(historicalPayer.id)
         }
     }
 
-    /// Guests are scoped to expense-only entries; the kind picker is hidden
-    /// and `draft.kind` stays at its default (`.expense`). Pinned above the
-    /// form: grouped lists reserve a built-in top margin for the first
-    /// section that no public config removes, so the tabs live outside the
-    /// form — flush under the title.
+    /// The kind tabs. Pinned above the form: grouped lists reserve a
+    /// built-in top margin for the first section that no public config
+    /// removes, so the tabs live outside the form — flush under the title.
     @ViewBuilder
     private var kindTabs: some View {
-        if !isGuest {
-            // Hug the segment titles instead of stretching edge to edge;
-            // the infinite frame centers the hugged control.
-            Picker(L10n.string("quick.accountType", defaultValue: "Account Type"), selection: $draft.kind) {
-                ForEach(QuickEntryKind.allCases) { kind in
-                    Text(kind.label).tag(kind)
-                }
+        // Hug the segment titles instead of stretching edge to edge;
+        // the infinite frame centers the hugged control.
+        Picker(L10n.string("quick.accountType", defaultValue: "Account Type"), selection: $draft.kind) {
+            ForEach(QuickEntryKind.allCases) { kind in
+                Text(kind.label).tag(kind)
             }
-            .pickerStyle(.segmented)
-            .controlSize(.regular)
-            .fixedSize()
-            .frame(maxWidth: .infinity)
-            // Breathing gap to the form below (the VStack spacing is zero
-            // so the form meets the calculator flush).
-            .padding(.bottom, 8)
-            .onChange(of: draft.kind) {
-                // Both sides restart unselected when the scenario changes.
-                draft.debitAccountId = nil
-                draft.creditAccountId = nil
-                validationError = nil
-                // AI mode re-resolves the recognition's suggestion against
-                // the new kind's tree instead of applying the recents
-                // default, which would fight the AI's pick.
-                if recognitionSeed == nil {
-                    applyCategoryDefault()
-                } else {
-                    applyRecognitionCategory()
-                }
-            }
+        }
+        .pickerStyle(.segmented)
+        .controlSize(.regular)
+        .fixedSize()
+        .frame(maxWidth: .infinity)
+        // Breathing gap to the form below (the VStack spacing is zero
+        // so the form meets the calculator flush).
+        .padding(.bottom, 8)
+        .onChange(of: draft.kind) {
+            // Both sides restart unselected when the scenario changes.
+            draft.debitAccountId = nil
+            draft.creditAccountId = nil
+            validationError = nil
+            applyCategoryDefault()
         }
     }
 
@@ -491,45 +379,12 @@ struct QuickEntryView: View {
     /// — flush under the display while idle, sliding behind the keyboard
     /// while the memo chip is editing. The greedy bottom-aligned frame sits
     /// inside the keyboard-ignoring region: without it the keypad would
-    /// ride the expanded layer's center. AI mode swaps the numeric keypad
-    /// for the suggestion pad until the user falls back to manual editing;
-    /// both pads share the regular keypad's exact footprint, so the height
-    /// the display's resting padding reads never changes.
+    /// ride the expanded layer's center.
     private var memoPadLayer: some View {
-        Group {
-            if isRecognitionMode, !usesManualKeypad {
-                recognitionAmountPad
-            } else {
-                memoCalculator(.padOnly)
-            }
-        }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { memoPadBlockHeight = $0 }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .ignoresSafeArea(.keyboard, edges: .bottom)
-    }
-
-    /// The AI-mode pad: suggested amounts as one-tap keys, the confirm key
-    /// in the regular ✓ key's slot. Confirm shares `save` with the ✓ key —
-    /// same posting, toast, recents, and dismissal path.
-    private var recognitionAmountPad: some View {
-        RecognitionAmountPad(
-            recommended: recognitionSeed?.amount,
-            alternatives: recognitionSeed?.amountSuggestions ?? [],
-            currency: ledger?.currency,
-            engine: $engine,
-            selectedAmount: $selectedSuggestedAmount,
-            onConfirm: { Task { await save() } },
-            isConfirmDisabled: isPosting || draft.isSameAccount || !hasPostableAmount,
-            isCommitting: isPosting,
-            onManualEdit: { usesManualKeypad = true }
-        )
-    }
-
-    /// The AI pad's confirm gate: the regular ✓ validates the amount in
-    /// `save`, but the pad has no digit keys — an empty engine must read as
-    /// a disabled confirm instead of an alert.
-    private var hasPostableAmount: Bool {
-        (Double(engine.entry) ?? 0) > 0
+        memoCalculator(.padOnly)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { memoPadBlockHeight = $0 }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .ignoresSafeArea(.keyboard, edges: .bottom)
     }
 
     private func memoCalculator(_ visibility: CalculatorView.Visibility) -> CalculatorView {
@@ -835,15 +690,7 @@ struct QuickEntryView: View {
                     // ledger-scoped, so a fresh add drops the previous
                     // ledger's selections; the defaults below re-apply
                     // against the new ledger's data. Edits keep their
-                    // draft — the server rejects a cross-ledger update
-                    // and the error surfaces in `validationError`.
-                    if ledger.isGuest {
-                        // Guest ledgers hide the kind picker and are
-                        // expense-only, so the kind is forced too — a
-                        // kind picked on the previous ledger would
-                        // otherwise stick with no way to change it.
-                        draft.kind = .expense
-                    }
+                    // draft.
                     draft.debitAccountId = nil
                     draft.creditAccountId = nil
                     draft.participants = []
@@ -880,22 +727,16 @@ struct QuickEntryView: View {
             // `noActiveLedger`.
             async let postingLedgerLoad: Void = postingJournal.load(ledgerId: ledger.id)
             await accountStore.load(ledgerId: ledger.id)
-            await memberStore.load(ledgerId: ledger.id, myUserId: nil)
+            await memberStore.load(ledgerId: ledger.id)
             // Bound sheets fill the project cache without claiming scope;
             // unbound ones already have it warm from the switcher.
             if binding != nil {
                 await appProjectStore.prefetch(ledgerId: ledger.id)
             }
             await postingLedgerLoad
-            // AI mode prefills the recognition's suggestion instead of the
-            // recents-based default — the two prefills must never race.
-            if recognitionSeed == nil {
-                applyCategoryDefault()
-            }
-            applyGuestProjectDefault()
+            applyCategoryDefault()
             applyScopedProjectDefault()
             applyBinding()
-            applyRecognitionCategory()
         }
         // The switcher inside this sheet can change the scope mid-edit:
         // follow it so a pinned entry never outlives its scope, and an
@@ -904,34 +745,6 @@ struct QuickEntryView: View {
             applyScopedProjectDefault()
             applyPreferenceLayout()
         }
-        // Warms the avatar cache for everyone pickable here — see
-        // `pickableAvatarURLs`. The payer menu snapshots at presentation
-        // and can only show photos already in the session cache, so the
-        // candidates must be fetched before its first open. Re-runs when
-        // the candidate set changes (roster load, project switch); the
-        // cache coalesces in-flight fetches and serves repeats free.
-        .task(id: pickableAvatarFetchKey) {
-            for url in pickableAvatarURLs {
-                _ = await AvatarImageCache.shared.image(for: url)
-            }
-        }
-    }
-
-    /// Every pickable person's avatar URL (payer + participants, deduped)
-    /// — the prefetch set that makes the payer menu's synchronous cache
-    /// read hit. The participants sheet needs no help: its rows fetch
-    /// async on their own.
-    private var pickableAvatarURLs: [URL] {
-        let people = payerCandidates + participantCandidates
-        return Array(Set(
-            people.compactMap {
-                ProfileStore.absoluteAvatarURL($0.avatar, baseURL: auth.apiBaseURL)
-            }
-        ))
-    }
-
-    private var pickableAvatarFetchKey: String {
-        pickableAvatarURLs.map(\.absoluteString).sorted().joined(separator: " ")
     }
 
     /// Re-reads the stored chip arrangement for the current quick-entry
@@ -952,14 +765,11 @@ struct QuickEntryView: View {
     /// one with subs opens an inline bubble listing them), and a trailing
     /// "More" chip opens the hierarchical picker sheet for long-tail
     /// categories. Transfer has no category side and shows nothing.
-    /// AI mode starts on the recognition's suggestion subset instead —
-    /// suggested chips plus a trailing 全部 chip, no recents row — and
-    /// joins this common path once the user taps 全部.
     @ViewBuilder
     private var categorySection: some View {
         if let side = categorySide {
             Section {
-                if !recentCategoryEntries.isEmpty, !showsSuggestedCategories {
+                if !recentCategoryEntries.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(L10n.string("quick.categories.recent", defaultValue: "Recent"))
                             .font(.footnote)
@@ -992,11 +802,10 @@ struct QuickEntryView: View {
     }
 
     /// Whether the budget-exclusion control may render at all: the budget
-    /// counts expense value only, and guests are excluded like the
-    /// countsInLedger choice, since the budget is full-role ledger state
-    /// they can't see. One rule behind both the chip and the more-sheet row.
+    /// counts expense value only. One rule behind both the chip and the
+    /// more-sheet row.
     private var canToggleBudget: Bool {
-        draft.kind == .expense && !isGuest
+        draft.kind == .expense
     }
 
     /// The exception-side read of the counting flag — the copy names the
@@ -1013,9 +822,9 @@ struct QuickEntryView: View {
     /// budget-excluded list turns the toggle on, anything else off (so a
     /// pick that moves from an excluded tree back to a counted leaf clears
     /// it again). Reads the exclusions off the dashboard's budget report;
-    /// when that never loaded (guests, cold start) the default is counted.
+    /// when that never loaded (cold start) the default is counted.
     private func resolveBudgetDefault() {
-        guard !didTouchBudgetToggle, !isGuest else { return }
+        guard !didTouchBudgetToggle else { return }
         draft.excludedFromBudget = BudgetMath.isExcludedByCategory(
             leafAccountId: categorySelection.wrappedValue,
             accounts: accountStore.visible,
@@ -1042,13 +851,7 @@ struct QuickEntryView: View {
     /// most, so laziness buys nothing here; fixed rows hand the List an
     /// exact height on the first pass.
     private func categoryGrid(side: AccountSide) -> some View {
-        let suggestions = showsSuggestedCategories ? suggestedCategoryEntries : []
-        // The suggestion subset renders suggested chips plus the trailing
-        // 全部 chip — never More/manage (the subset IS the short list the
-        // user was handed). The regular composition follows once 全部 wins.
-        let cellCount = suggestions.isEmpty
-            ? categoryEntries.count + 1 + ((binding == nil && canPost) ? 1 : 0)
-            : suggestions.count + 1
+        let cellCount = categoryEntries.count + 1 + ((binding == nil && canPost) ? 1 : 0)
         let rowCount = (cellCount + Self.gridColumns - 1) / Self.gridColumns
         return VStack(spacing: 10) {
             ForEach(0..<rowCount, id: \.self) { row in
@@ -1056,7 +859,7 @@ struct QuickEntryView: View {
                 let end = min(start + Self.gridColumns, cellCount)
                 HStack(spacing: 6) {
                     ForEach(start..<end, id: \.self) { index in
-                        categoryGridCell(at: index, side: side, suggestions: suggestions)
+                        categoryGridCell(at: index, side: side)
                     }
                     // Pad the trailing row so its cells keep the column
                     // width a full row gives them.
@@ -1068,64 +871,22 @@ struct QuickEntryView: View {
         }
     }
 
-    /// The grid cell at a flattened index. The suggestion subset: AI chips
-    /// then the 全部 chip. The regular grid: categories first, then the
-    /// More chip, then the manage chip — owner/editor on the recording
-    /// ledger only (guests and viewers never see it), and bound sheets hide
-    /// it too: the manage screen follows the app's active ledger, which a
-    /// widget-bound sheet may not be recording into.
+    /// The grid cell at a flattened index: categories first, then the
+    /// More chip, then the manage chip — and bound sheets hide the manage
+    /// chip: the manage screen follows the app's active ledger, which a
+    /// sheet bound to another target may not be recording into.
     @ViewBuilder
     private func categoryGridCell(
         at index: Int,
-        side: AccountSide,
-        suggestions: [AccountTreeEntry]
+        side: AccountSide
     ) -> some View {
-        if !suggestions.isEmpty {
-            if index < suggestions.count {
-                suggestedCategoryChip(suggestions[index])
-            } else {
-                allCategoriesChip
-            }
-        } else if index < categoryEntries.count {
+        if index < categoryEntries.count {
             categoryChip(categoryEntries[index])
         } else if index == categoryEntries.count {
             moreChip(side: side)
         } else {
             categoryManageChip
         }
-    }
-
-    /// A suggested category's grid cell: the resolved leaf, always directly
-    /// selectable — the resolver only accepts leaves, so there is no
-    /// sub-picker bubble behind these chips. A sub shows its parent chain
-    /// as a breadcrumb, the same "<parent>-<sub>" convention the picked-sub
-    /// chip uses.
-    private func suggestedCategoryChip(_ entry: AccountTreeEntry) -> some View {
-        Button {
-            selectCategory(entry.id)
-        } label: {
-            categoryCellLabel(
-                entry,
-                isSelected: categorySelection.wrappedValue == entry.id,
-                hasSubs: false,
-                name: breadcrumbName(for: entry),
-                diameter: Self.gridIconDiameter
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    /// "<parent>-<sub>" for a sub-category — a top-level category's own
-    /// name. Walks the full chain, though the data grows sub-subs only
-    /// rarely, so deep paths read in full.
-    private func breadcrumbName(for entry: AccountTreeEntry) -> String {
-        var names = [entry.account.displayName]
-        var cursor = entry.account.parentId.flatMap { categoryTreeById[$0] }
-        while let node = cursor {
-            names.append(node.account.displayName)
-            cursor = node.account.parentId.flatMap { categoryTreeById[$0] }
-        }
-        return names.reversed().joined(separator: "-")
     }
 
     /// Icon-over-name grid cell: a tinted circle carries the category's
@@ -1381,31 +1142,6 @@ struct QuickEntryView: View {
         .buttonStyle(.plain)
     }
 
-    /// The AI grid's trailing chip: leaves the suggestion subset for the
-    /// full category grid — the regular quick entry's exact surface, More
-    /// and manage chips and the recents row included. One-way: once the
-    /// user asks for everything the AI shortlist has served its purpose.
-    private var allCategoriesChip: some View {
-        Button {
-            showsAllCategories = true
-        } label: {
-            VStack(spacing: 6) {
-                Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 24))
-                    .frame(width: 48, height: 48)
-                    .background(Circle().fill(backgroundSettings.chipSurface))
-                    .foregroundStyle(.secondary)
-                Text(L10n.string("quick.categories.all", defaultValue: "All"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
     private func categoryIcon(
         _ icon: String?,
         diameter: CGFloat,
@@ -1461,12 +1197,9 @@ struct QuickEntryView: View {
     /// the more button fixed at the trailing edge. The layout decides
     /// which fields render as chips here and which wait in the more
     /// sheet's form behind the button. Some fields hide contextually:
-    /// guests get no account chip (their pay side falls back to the
-    /// ledger's default pocket on the server), the participants chip
-    /// hides when no candidates exist, the payer chip hides when
-    /// there's no candidate or historical payer to pick, and the two
-    /// counting toggles hide out of scope — budget outside expenses,
-    /// counts-in-ledger on guest ledgers.
+    /// the participants chip hides when no candidates exist, the payer
+    /// chip hides when there's no candidate or historical payer to pick,
+    /// and the budget toggle hides outside expenses.
     private var quickFieldsBar: some View {
         HStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -1516,27 +1249,25 @@ struct QuickEntryView: View {
     private func chip(for field: QuickEntryField) -> some View {
         switch field {
         case .account:
-            if !isGuest {
-                switch draft.kind {
-                case .expense:
-                    accountChip(
-                        title: creditLabel,
-                        side: .credit,
-                        selected: draft.creditAccountId,
-                        entries: creditEntries
-                    )
-                case .income:
-                    accountChip(
-                        title: debitLabel,
-                        side: .debit,
-                        selected: draft.debitAccountId,
-                        entries: debitEntries
-                    )
-                case .transfer:
-                    // The transfer's pockets render as the fixed form
-                    // section on the main screen, not as chips.
-                    EmptyView()
-                }
+            switch draft.kind {
+            case .expense:
+                accountChip(
+                    title: creditLabel,
+                    side: .credit,
+                    selected: draft.creditAccountId,
+                    entries: creditEntries
+                )
+            case .income:
+                accountChip(
+                    title: debitLabel,
+                    side: .debit,
+                    selected: draft.debitAccountId,
+                    entries: debitEntries
+                )
+            case .transfer:
+                // The transfer's pockets render as the fixed form
+                // section on the main screen, not as chips.
+                EmptyView()
             }
         case .memo:
             if isMemoEditing {
@@ -1601,12 +1332,7 @@ struct QuickEntryView: View {
                 paidByChip
             }
         case .countsInLedger:
-            // Guests are forced into project scope server-side, so the
-            // choice is theirs only on full-role ledgers — same rule as
-            // the more-sheet row.
-            if !isGuest {
-                countsInLedgerChip
-            }
+            countsInLedgerChip
         case .budget:
             if canToggleBudget {
                 budgetChip
@@ -1632,30 +1358,25 @@ struct QuickEntryView: View {
     private func row(for field: QuickEntryField) -> some View {
         switch field {
         case .account:
-            // Guests are expense-only and their pay side falls back to the
-            // ledger's default pocket on the server, so they get no
-            // account row.
-            if !isGuest {
-                switch draft.kind {
-                case .expense:
-                    accountRow(
-                        title: creditLabel,
-                        side: .credit,
-                        selection: $draft.creditAccountId,
-                        entries: creditEntries
-                    )
-                case .income:
-                    accountRow(
-                        title: debitLabel,
-                        side: .debit,
-                        selection: $draft.debitAccountId,
-                        entries: debitEntries
-                    )
-                case .transfer:
-                    // The transfer's pockets render as the fixed form
-                    // section on the main screen — not repeated here.
-                    EmptyView()
-                }
+            switch draft.kind {
+            case .expense:
+                accountRow(
+                    title: creditLabel,
+                    side: .credit,
+                    selection: $draft.creditAccountId,
+                    entries: creditEntries
+                )
+            case .income:
+                accountRow(
+                    title: debitLabel,
+                    side: .debit,
+                    selection: $draft.debitAccountId,
+                    entries: debitEntries
+                )
+            case .transfer:
+                // The transfer's pockets render as the fixed form
+                // section on the main screen — not repeated here.
+                EmptyView()
             }
         case .memo:
             LabeledContent(memoFieldTitle) {
@@ -1748,17 +1469,7 @@ struct QuickEntryView: View {
                     Text(scopedProject.name)
                         .foregroundStyle(.secondary)
                 }
-            } else if binding == nil, isGuest, let pinned = guestPinnedProject {
-                // Scope degraded to nil (this guest ledger's projects have
-                // all archived) but the draft still carries the auto-pinned
-                // project — name it, so the save's server rejection ("This
-                // project is archived") has a visible subject instead of a
-                // form missing its project row entirely.
-                LabeledContent(L10n.string("quick.project", defaultValue: "Project")) {
-                    Text(pinned.name)
-                        .foregroundStyle(.secondary)
-                }
-            } else if !isGuest, !ledgerProjects.isEmpty {
+            } else if !ledgerProjects.isEmpty {
                 Picker(L10n.string("quick.project", defaultValue: "Project"), selection: Binding(
                     get: { draft.projectId ?? "" },
                     set: { draft.projectId = $0.isEmpty ? nil : $0 }
@@ -1776,17 +1487,14 @@ struct QuickEntryView: View {
                 }
             }
         case .countsInLedger:
-            // Guests are forced into project scope server-side, so the
-            // choice is theirs only on full-role ledgers. The copy names
-            // the exception (不计入收支), so the toggle binds to its
-            // negation: on = excluded, the mirror of the draft's flag.
-            if !isGuest {
-                Toggle(isOn: Binding(
-                    get: { excludesFromIncomeExpense },
-                    set: { draft.countsInLedger = !$0 }
-                )) {
-                    Text(L10n.string("quick.excludeFromIncomeExpense", defaultValue: "Exclude from Income & Expense"))
-                }
+            // The copy names the exception (不计入收支), so the toggle
+            // binds to its negation: on = excluded, the mirror of the
+            // draft's flag.
+            Toggle(isOn: Binding(
+                get: { excludesFromIncomeExpense },
+                set: { draft.countsInLedger = !$0 }
+            )) {
+                Text(L10n.string("quick.excludeFromIncomeExpense", defaultValue: "Exclude from Income & Expense"))
             }
         case .budget:
             if canToggleBudget {
@@ -2269,13 +1977,13 @@ struct QuickEntryView: View {
     }
 
     /// Read-only trailing label for bound sheets: the scope the entry will
-    /// record into — the bound project (folder glyph, person-badged on guest
-    /// ledgers) or the bound ledger. Not tappable; the target is fixed.
+    /// record into — the bound project or the bound ledger. Not tappable;
+    /// the target is fixed.
     private var boundScopeLabel: some View {
         HStack(spacing: 4) {
             if let binding {
                 if binding.projectId != nil {
-                    Image(systemName: binding.ledger.isGuest ? "folder.badge.person.crop" : "folder")
+                    Image(systemName: "folder")
                 } else {
                     Image(systemName: "text.book.closed")
                 }
@@ -2375,28 +2083,6 @@ struct QuickEntryView: View {
     /// Top-level categories for the grid.
     private var categoryEntries: [AccountTreeEntry] {
         categoryTree.filter { $0.depth == 0 }
-    }
-
-    /// True when the sheet opened with a screenshot recognition — the
-    /// AI-mode surfaces (suggestion grid, amount pad) key off this.
-    private var isRecognitionMode: Bool {
-        recognitionSeed != nil
-    }
-
-    /// Whether the grid renders the recognition's suggestion subset rather
-    /// than the full tree: AI mode before 全部, and only while at least one
-    /// suggestion resolves against the current kind's tree — an empty
-    /// shortlist would strand the user behind a 全部 tap for no reason.
-    private var showsSuggestedCategories: Bool {
-        isRecognitionMode && !showsAllCategories && !suggestedCategoryEntries.isEmpty
-    }
-
-    /// The recognition's category suggestions resolved against the current
-    /// kind's tree — the recommended path first, then the alternatives,
-    /// de-duplicated, misses dropped (see `RecognitionSeeding`).
-    private var suggestedCategoryEntries: [AccountTreeEntry] {
-        guard let recognitionSeed else { return [] }
-        return RecognitionSeeding.suggestedCategoryEntries(for: recognitionSeed, tree: categoryTree)
     }
 
     /// Direct children of a grid category, in tree order.
@@ -2501,35 +2187,6 @@ struct QuickEntryView: View {
         resolveBudgetDefault()
     }
 
-    /// AI mode's category prefill: the recognition's best suggestion that
-    /// resolves against the current kind's tree — the recommended path
-    /// when it maps, else the first alternative that does. Runs after the
-    /// accounts load and on every kind round-trip (which clears both sides
-    /// first); the recents-based default never runs in AI mode, so the
-    /// AI's pick can't be fought by it. No resolution (empty shortlist)
-    /// leaves the pick empty for the user to correct.
-    private func applyRecognitionCategory() {
-        guard let recommended = suggestedCategoryEntries.first else { return }
-        categorySelection.wrappedValue = recommended.account.id
-        // The AI's pick re-derives the toggle's default the same way a
-        // manual pick would.
-        resolveBudgetDefault()
-    }
-
-    /// A guest's only project pre-fills the assignment so they only have to
-    /// pick the category and the amount. With multiple projects the scoped
-    /// default below takes over instead — guests auto-claim the first
-    /// project, so the draft is still pinned rather than left unassigned
-    /// (validated server-side too). The count deliberately ignores
-    /// `isActive`: when the only project has archived, pinning it keeps
-    /// the payload named so the save fails with the server's accurate
-    /// "This project is archived" — the project row above names the
-    /// subject (`guestPinnedProject`).
-    private func applyGuestProjectDefault() {
-        guard isGuest, draft.projectId == nil, ledgerProjects.count == 1 else { return }
-        draft.projectId = ledgerProjects[0].id
-    }
-
     /// A project scoped in the ledger switcher fixes new entries: the draft
     /// follows the scope — live, if it changes while the sheet is open — so
     /// everything recorded under a project scope belongs to that project.
@@ -2605,7 +2262,7 @@ struct QuickEntryView: View {
     /// in `validationError` and never posts the entry.
     private func uploadLocalAttachments() async throws {
         guard let ledgerId = postingJournal.ledgerId else {
-            throw APIError.noActiveLedger
+            throw LocalStoreError.storageUnavailable
         }
         for index in draft.attachments.indices {
             guard let data = draft.attachments[index].localData,
@@ -2637,10 +2294,6 @@ struct QuickEntryView: View {
             return
         }
         draft.amount = amount
-        if isGuest, draft.projectId == nil {
-            validationError = L10n.string("quick.projectRequired", defaultValue: "Choose a project.")
-            return
-        }
         guard draft.isValid else {
             validationError = L10n.string("quick.accountRequired", defaultValue: "Please pick the required account(s).")
             return
@@ -2649,10 +2302,10 @@ struct QuickEntryView: View {
         isPosting = true
         defer { isPosting = false }
         do {
-            // Photo receipts first: local picks upload against the posting
+            // Photo receipts first: local picks stage against the posting
             // ledger and convert to claimed refs, so the save payload only
-            // ever carries server ids. Sequential — one request per photo
-            // — and any failure aborts the save: the entry never posts
+            // ever carries claimed ids. Sequential — one stage per photo —
+            // and any failure aborts the save: the entry never posts
             // half-attached.
             try await uploadLocalAttachments()
             if let editedEntry {

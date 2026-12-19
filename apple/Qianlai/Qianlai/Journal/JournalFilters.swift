@@ -449,7 +449,7 @@ struct JournalFilterButton: View {
     /// The project currently claiming scope in the ledger switcher.
     private var scopedProject: QianlaiProject? {
         guard let ledger = ledgerStore.activeLedger else { return nil }
-        return projectStore.scopedProject(in: ledger.id, isGuestLedger: ledger.isGuest)
+        return projectStore.scopedProject(in: ledger.id)
     }
 
     /// The sheet itself. The scope-claimed project is visible but locked

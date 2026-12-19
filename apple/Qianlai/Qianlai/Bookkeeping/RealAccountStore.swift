@@ -20,7 +20,6 @@ final class RealAccountStore {
     init() {
         observeLocalDataChanges()
     }
-    let client = APIClient.shared
 
     private(set) var realAccounts: [RealAccount] = []
     private(set) var totals: RealAccountTotals?
@@ -42,30 +41,18 @@ final class RealAccountStore {
     func load() async {
         isLoading = true
         defer { isLoading = false }
-        // Local branch (C3): the real accounts resolve from the
-        // on-device store against the active local ledger's pockets.
-        // Owner-agnostic (ISSUE-254): rows another device stamped with
-        // its own owner id are this person's accounts too — the read
-        // side must not filter by the local installation identity.
-        if let active = LocalStoreGateway.shared.ledgerIdForRealAccounts(),
-           let reportRepository = LocalStoreGateway.shared.reportRepository {
-            let result = try? await reportRepository.realAccounts(ledgerId: active)
-            realAccounts = result?.accounts ?? []
-            totals = result?.totals ?? RealAccountTotals(assets: 0, liabilities: 0, netWorth: 0)
-            loadError = nil
-            return
-        }
-        do {
-            let response: RealAccountsResponse = try await client.request(
-                "GET",
-                "bookkeeping/real-accounts"
-            )
-            realAccounts = response.realAccounts
-            totals = response.totals
-            loadError = nil
-        } catch {
-            loadError = error.localizedDescription
-        }
+        // The real accounts resolve from the on-device store against the
+        // active ledger's pockets. Owner-agnostic (ISSUE-254): rows
+        // another device stamped with its own owner id are this person's
+        // accounts too — the read side must not filter by the local
+        // installation identity.
+        guard let active = LocalStoreGateway.shared.ledgerIdForRealAccounts(),
+              let reportRepository = LocalStoreGateway.shared.reportRepository
+        else { return }
+        let result = try? await reportRepository.realAccounts(ledgerId: active)
+        realAccounts = result?.accounts ?? []
+        totals = result?.totals ?? RealAccountTotals(assets: 0, liabilities: 0, netWorth: 0)
+        loadError = nil
     }
 
     func create(
@@ -74,17 +61,11 @@ final class RealAccountStore {
         icon: String?,
         meta: [String: JSONValue]?
     ) async throws {
-        if let write = LocalStoreGateway.shared.realAccountWrite() {
-            _ = try await write.createRealAccount(
-                ownerId: LocalIdentity.userId, name: name, type: type, icon: icon, meta: meta
-            )
-            await load()
-            return
+        guard let write = LocalStoreGateway.shared.realAccountWrite() else {
+            throw LocalStoreError.storageUnavailable
         }
-        _ = try await client.send(
-            "POST",
-            "bookkeeping/real-accounts",
-            body: CreateRealAccountBody(name: name, type: type, icon: icon, meta: meta)
+        _ = try await write.createRealAccount(
+            ownerId: LocalIdentity.userId, name: name, type: type, icon: icon, meta: meta
         )
         await load()
     }
@@ -95,46 +76,29 @@ final class RealAccountStore {
         icon: String?,
         meta: [String: JSONValue]?
     ) async throws {
-        if let write = LocalStoreGateway.shared.realAccountWrite() {
-            try await write.updateRealAccount(
-                id: real.id, name: name, status: nil, icon: icon, meta: meta
-            )
-            await load()
-            return
+        guard let write = LocalStoreGateway.shared.realAccountWrite() else {
+            throw LocalStoreError.storageUnavailable
         }
-        _ = try await client.send(
-            "PATCH",
-            "bookkeeping/real-accounts/\(real.id)",
-            body: UpdateRealAccountBody(name: name, status: nil, icon: icon, meta: meta)
+        try await write.updateRealAccount(
+            id: real.id, name: name, status: nil, icon: icon, meta: meta
         )
         await load()
     }
 
     func archiveToggle(_ real: RealAccount) async throws {
         let status = real.isArchived ? "active" : "archived"
-        if let write = LocalStoreGateway.shared.realAccountWrite() {
-            try await write.updateRealAccount(id: real.id, name: nil, status: status, icon: nil, meta: nil)
-            await load()
-            return
+        guard let write = LocalStoreGateway.shared.realAccountWrite() else {
+            throw LocalStoreError.storageUnavailable
         }
-        _ = try await client.send(
-            "PATCH",
-            "bookkeeping/real-accounts/\(real.id)",
-            body: UpdateRealAccountBody(name: nil, status: status, icon: nil, meta: nil)
-        )
+        try await write.updateRealAccount(id: real.id, name: nil, status: status, icon: nil, meta: nil)
         await load()
     }
 
     func delete(_ real: RealAccount) async throws {
-        if let write = LocalStoreGateway.shared.realAccountWrite() {
-            try await write.deleteRealAccount(id: real.id)
-            await load()
-            return
+        guard let write = LocalStoreGateway.shared.realAccountWrite() else {
+            throw LocalStoreError.storageUnavailable
         }
-        _ = try await client.send(
-            "DELETE",
-            "bookkeeping/real-accounts/\(real.id)"
-        )
+        try await write.deleteRealAccount(id: real.id)
         await load()
     }
 

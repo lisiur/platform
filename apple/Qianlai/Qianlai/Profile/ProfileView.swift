@@ -5,20 +5,14 @@
 //  Created by Lisiur Day on 2026/8/26.
 //
 
-import PhotosUI
 import SwiftUI
 
-/// Account hub: avatar/name/password management plus links to real accounts,
-/// ledger management, and language — with the journal, chart of accounts,
-/// and reports grouped under the active ledger.
-///
-/// Project-scoped guests don't have ledger chrome to manage — the entire
-/// `ledgerSection` (which uses the active ledger name as its header) is
-/// hidden, and the "Ledgers" link in `manageSection` opens with guest
-/// ledgers expanded into their projects, so the project member never
-/// sees a ledger name from the profile tab.
+/// Settings hub: links to real accounts, ledger management, and language —
+/// with the journal, chart of accounts, budgets, projects, and reports
+/// grouped under the active ledger. No account surfaces: the local-only
+/// product line has no account surfaces; the iCloud
+/// sync section stays (the local ledger's cross-device sync rides it).
 struct ProfileView: View {
-    @Environment(AuthManager.self) private var auth
     @Environment(LedgerStore.self) private var ledgerStore
     @Environment(ProjectStore.self) private var projectStore
     @Environment(LocaleSettings.self) private var localeSettings
@@ -26,42 +20,22 @@ struct ProfileView: View {
     @Environment(PrivacySettings.self) private var privacySettings
     @Environment(AppLockController.self) private var appLock
     @Environment(ToastCenter.self) private var toast
-    @State private var store = ProfileStore()
     @State private var isShowingLedgerForm = false
     @State private var isShowingNewProject = false
-    @State private var isShowingJoin = false
-    @State private var isShowingNameSheet = false
-    @State private var isShowingPasswordSheet = false
-    @State private var isShowingImporter = false
-    @State private var avatarItem: PhotosPickerItem?
 
-    /// True when the viewer is project-scoped on the active ledger —
-    /// they shouldn't see ledger-management chrome anywhere on this tab.
-    private var isGuest: Bool {
-        ledgerStore.activeLedger?.isGuest ?? false
-    }
-
-    /// The tab arrangement only applies to a plain ledger scope — guests
-    /// and project scopes render the fixed bar (same rule as the tab bar
+    /// The tab arrangement only applies to a plain ledger scope — a
+    /// project scope renders the fixed bar (same rule as the tab bar
     /// itself), so the customization entry hides there.
     private var isTabCustomizationAvailable: Bool {
         guard let ledger = ledgerStore.activeLedger else { return true }
-        let isProjectScoped = projectStore
-            .scopedProject(in: ledger.id, isGuestLedger: ledger.isGuest) != nil
-        return !PreferenceStore.isTabBarFixed(isGuest: isGuest, isProjectScoped: isProjectScoped)
+        let isProjectScoped = projectStore.scopedProject(in: ledger.id) != nil
+        return !PreferenceStore.isTabBarFixed(isProjectScoped: isProjectScoped)
     }
 
-    /// Mirrors the projects list's create gate exactly: the project form
-    /// posts into the active ledger, so it needs one, active, with the
-    /// caller at editor or above.
-    private var canCreateProject: Bool {
-        guard let ledger = ledgerStore.activeLedger else { return false }
-        return LedgerPolicy.canManageProjects(role: ledger.myRole, ledgerActive: ledger.isActive)
-    }
-
-    /// The relocated create/join menu (bare plus icon) — the gates live
-    /// in the toolbar comment above.
-    private var collaborationMenu: some View {
+    /// The create menu (bare plus icon): a new ledger, or a new project in
+    /// the active ledger. Both are local operations; the project form
+    /// needs an active ledger to post into.
+    private var createMenu: some View {
         Menu {
             Button {
                 isShowingLedgerForm = true
@@ -81,58 +55,37 @@ struct ProfileView: View {
                     )
                 }
             }
-            Button {
-                isShowingJoin = true
-            } label: {
-                Label(L10n.string("dashboard.joinViaQrcode", defaultValue: "Join via qrcode"), systemImage: "qrcode")
-            }
         } label: {
             Image(systemName: "plus")
         }
     }
 
+    /// Mirrors the projects list's create gate: the project form posts
+    /// into the active ledger, so it needs one that is active.
+    private var canCreateProject: Bool {
+        ledgerStore.activeLedger?.isActive == true
+    }
+
     var body: some View {
         List {
-            userSection
             manageSection
-            if !isGuest {
-                ledgerSection
-            }
+            ledgerSection
             languageSection
             privacySection
             syncSection
-            if auth.isLoggedIn {
-                Section {
-                    Button(role: .destructive) {
-                        Task { await auth.logout() }
-                    } label: {
-                        Label(L10n.string("profile.signOut", defaultValue: "Sign Out"), systemImage: "rectangle.portrait.and.arrow.right")
-                            .foregroundStyle(.red)
-                    }
-                    .appCardRow()
-                }
-            }
+            localFootnoteSection
         }
         .appBackgroundSink()
         .navigationTitle(Text(L10n.string("profile.title", defaultValue: "Me")))
         .toolbar {
-            // The dashboard toolbar's former plus menu, relocated here:
-            // create a ledger (any signed-in user can own one), create a
-            // project in the active ledger (editor+, the same gate the
-            // projects list uses), and join someone else's ledger with a
-            // share code. Inviting lives on the members page (ledger) and
-            // the projects list (project).
+            // The create menu: a ledger, or a project in the active ledger.
             #if os(iOS)
             ToolbarItem(placement: .platformTopBarTrailing) {
-                if auth.isLoggedIn {
-                    collaborationMenu
-                }
+                createMenu
             }
             #else
             ToolbarItem(placement: .primaryAction) {
-                if auth.isLoggedIn {
-                    collaborationMenu
-                }
+                createMenu
             }
             #endif
         }
@@ -151,90 +104,9 @@ struct ProfileView: View {
                 }
             }
         }
-        #if os(iOS)
-        .sheet(isPresented: $isShowingJoin) {
-            JoinLedgerScanView()
-        }
-        #endif
-        .sheet(isPresented: $isShowingNameSheet) {
-            NavigationStack {
-                EditNameView(store: store)
-            }
-        }
-        .sheet(isPresented: $isShowingPasswordSheet) {
-            NavigationStack {
-                ChangePasswordView(store: store)
-            }
-        }
-        .photosPicker(
-            isPresented: $isShowingImporter,
-            selection: $avatarItem,
-            matching: .images
-        )
-        .onChange(of: avatarItem) { _, item in
-            guard let item else { return }
-            avatarItem = nil
-            Task { await uploadAvatar(from: item) }
-        }
     }
 
     // MARK: - Sections
-
-    private var userSection: some View {
-        Section {
-            if auth.isLoggedIn {
-                HStack(spacing: 14) {
-                    avatar
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(auth.currentUser?.name ?? L10n.string("profile.unnamedUser", defaultValue: "Unnamed user"))
-                            .font(.body.weight(.semibold))
-                        if let email = auth.currentUser?.email {
-                            Text(email)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer()
-                }
-                .padding(.vertical, 4)
-                .appCardRow()
-                Button {
-                    isShowingNameSheet = true
-                } label: {
-                    Label(L10n.string("profile.editName", defaultValue: "Edit Name"), systemImage: "pencil")
-                }
-                .appCardRow()
-                Button {
-                    isShowingPasswordSheet = true
-                } label: {
-                    Label(L10n.string("profile.changePassword", defaultValue: "Change Password"), systemImage: "key")
-                }
-                .appCardRow()
-            } else {
-                // Signed out (F9): the identity section becomes the
-                // persistent login entry (AC9.5's functional core — the
-                // exact presentation is human-acceptance scope).
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(L10n.string("profile.signedOut.title", defaultValue: "未登录"))
-                        .font(.body.weight(.semibold))
-                    Text(L10n.string(
-                        "profile.signedOut.subtitle",
-                        defaultValue: "登录后可使用云账本与多人共享；本地账本无需登录。"
-                    ))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 4)
-                .appCardRow()
-                NavigationLink {
-                    LoginView()
-                } label: {
-                    Label(L10n.string("profile.signIn", defaultValue: "登录 / 注册"), systemImage: "person.crop.circle.badge.plus")
-                }
-                .appCardRow()
-            }
-        }
-    }
 
     private var manageSection: some View {
         Section(L10n.string("profile.manage", defaultValue: "Manage")) {
@@ -245,9 +117,7 @@ struct ProfileView: View {
             }
             .appCardRow()
             NavigationLink {
-                // Expanded for guests: guest-ledger rows render as their
-                // projects, never as ledger names.
-                LedgersView(expandGuestLedgers: isGuest)
+                LedgersView()
                     .appBackgroundSink()
             } label: {
                 Label(L10n.string("ledgers.title", defaultValue: "Ledgers"), systemImage: "text.book.closed")
@@ -284,15 +154,6 @@ struct ProfileView: View {
                 Label(L10n.string("budget.settings.title", defaultValue: "Budget Settings"), systemImage: "gauge.with.needle")
             }
             .appCardRow()
-            if let ledger = ledgerStore.activeLedger {
-                NavigationLink {
-                    MembersView(ledger: ledger, isModal: false)
-                        .appBackgroundSink()
-                } label: {
-                    Label(L10n.string("members.title", defaultValue: "Members"), systemImage: "person.2")
-                }
-                .appCardRow()
-            }
             NavigationLink {
                 ProjectsView()
             } label: {
@@ -433,6 +294,21 @@ struct ProfileView: View {
         }
     }
 
+    /// The local product line's one-line disclosure — what this version is
+    /// and where the data lives (F4). Deliberately does NOT say "完全
+    /// 离线": the ledger still syncs through the user's own iCloud.
+    private var localFootnoteSection: some View {
+        Section {
+            Text(L10n.string(
+                "profile.localFootnote",
+                defaultValue: "Qianlai 本地版：无账号、无 Qianlai 云端服务；账本数据保存在本设备，并通过你的 iCloud 同步。"
+            ))
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .listRowBackground(Color.clear)
+        }
+    }
+
     #if os(iOS)
     /// Arming runs one owner evaluation first — a device without a
     /// passcode can't host the lock (nothing would be able to unlock it),
@@ -453,218 +329,4 @@ struct ProfileView: View {
         }
     }
     #endif
-
-    private var avatar: some View {
-        let user = auth.currentUser
-        let url = ProfileStore.absoluteAvatarURL(user?.avatar, baseURL: auth.apiBaseURL)
-        let initial = String((user?.name ?? user?.email ?? "?").prefix(1)).uppercased()
-        return ZStack(alignment: .bottomTrailing) {
-            CachedAvatarImage(url: url, initial: initial)
-                .font(.title2.weight(.semibold))
-                .foregroundStyle(.white)
-                .frame(width: 64, height: 64)
-                .background(Circle().fill(Color.accentColor))
-                .clipShape(Circle())
-
-            Menu {
-                Button {
-                    isShowingImporter = true
-                } label: {
-                    Label(L10n.string("profile.chooseImage", defaultValue: "Choose Image…"), systemImage: "photo")
-                }
-            } label: {
-                Image(systemName: "camera.fill")
-                    .font(.caption2)
-                    .foregroundStyle(.white)
-                    .padding(6)
-                    .background(Circle().fill(Color.accentColor))
-                    .overlay(Circle().stroke(.background, lineWidth: 1.5))
-            }
-            .offset(x: 2, y: 2)
-        }
-    }
-
-    // MARK: - Avatar upload
-
-    private func uploadAvatar(from item: PhotosPickerItem) async {
-        do {
-            guard let image = try await item.loadTransferable(type: AvatarImage.self) else {
-                toast.show(L10n.string("profile.uploadFailed", defaultValue: "Upload failed"))
-                return
-            }
-            guard let data = ProfileStore.avatarJPEG(image.data) else {
-                toast.show(L10n.string("profile.uploadFailed", defaultValue: "Upload failed"))
-                return
-            }
-            guard data.count <= 5 * 1024 * 1024 else {
-                toast.show(L10n.string("profile.fileTooLarge", defaultValue: "File is too large. Max 5MB."))
-                return
-            }
-            try await store.uploadAvatar(
-                data: data,
-                fileName: "avatar.jpg",
-                mimeType: "image/jpeg",
-                auth: auth
-            )
-            toast.show(L10n.string("profile.avatarUpdated", defaultValue: "Avatar updated"))
-        } catch {
-            toast.show(error.localizedDescription)
-        }
-    }
-}
-
-/// Display-name editor.
-struct EditNameView: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(AuthManager.self) private var auth
-    @Environment(ToastCenter.self) private var toast
-    let store: ProfileStore
-
-    @State private var name = ""
-    @State private var error: String?
-    @State private var isSaving = false
-
-    var body: some View {
-        Form {
-            Section {
-                FormField(title: L10n.string("common.name", defaultValue: "Name"), error: nil) {
-                    TextField(L10n.string("common.yourName", defaultValue: "Your name"), text: $name)
-                        .textFieldStyle(.plain)
-                        .submitLabel(.done)
-                        .onSubmit { dismissKeyboard() }
-                }
-                .listRowBackground(Color.clear)
-            }
-            if let error {
-                Section {
-                    Label(error, systemImage: "exclamationmark.circle")
-                        .foregroundStyle(.red)
-                        .font(.footnote)
-                }
-            }
-        }
-        .navigationTitle(Text(L10n.string("profile.editName", defaultValue: "Edit Name")))
-        .inlineNavigationBarTitle()
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button(L10n.string("common.cancel", defaultValue: "Cancel")) { dismiss() }
-                    .disabled(isSaving)
-            }
-            ToolbarItem(placement: .confirmationAction) {
-                Button(isSaving ? L10n.string("common.saving", defaultValue: "Saving…") : L10n.string("common.save", defaultValue: "Save")) {
-                    Task { await save() }
-                }
-                .disabled(isSaving)
-            }
-        }
-        .onAppear {
-            name = auth.currentUser?.name ?? ""
-        }
-    }
-
-    private func save() async {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            error = L10n.string("profile.nameRequired", defaultValue: "Name is required")
-            return
-        }
-        isSaving = true
-        defer { isSaving = false }
-        do {
-            try await store.updateName(trimmed, auth: auth)
-            toast.show(L10n.string("profile.updated", defaultValue: "Profile updated"))
-            dismiss()
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
-}
-
-/// Password change form (server enforces 10–256 chars w/ letters + digits).
-struct ChangePasswordView: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(ToastCenter.self) private var toast
-    let store: ProfileStore
-
-    @State private var currentPassword = ""
-    @State private var newPassword = ""
-    @State private var confirmPassword = ""
-    @State private var error: String?
-    @State private var isSaving = false
-
-    var body: some View {
-        Form {
-            Section {
-                FormField(title: L10n.string("profile.currentPassword", defaultValue: "Current Password"), error: nil) {
-                    SecureField(L10n.string("profile.currentPasswordPlaceholder", defaultValue: "Enter your current password"), text: $currentPassword)
-                        .textFieldStyle(.plain)
-                        .submitLabel(.done)
-                        .onSubmit { dismissKeyboard() }
-                }
-                .listRowBackground(Color.clear)
-                FormField(title: L10n.string("profile.newPassword", defaultValue: "New Password"), error: nil) {
-                    SecureField(L10n.string("common.passwordMin", defaultValue: "At least 10 characters"), text: $newPassword)
-                        .textFieldStyle(.plain)
-                        .submitLabel(.done)
-                        .onSubmit { dismissKeyboard() }
-                }
-                .listRowBackground(Color.clear)
-                FormField(title: L10n.string("profile.confirmPassword", defaultValue: "Confirm New Password"), error: nil) {
-                    SecureField(L10n.string("profile.repeatPassword", defaultValue: "Repeat the new password"), text: $confirmPassword)
-                        .textFieldStyle(.plain)
-                        .submitLabel(.done)
-                        .onSubmit { dismissKeyboard() }
-                }
-                .listRowBackground(Color.clear)
-            } footer: {
-                Text(L10n.string("profile.passwordRule", defaultValue: "10–256 characters with both letters and numbers."))
-            }
-            if let error {
-                Section {
-                    Label(error, systemImage: "exclamationmark.circle")
-                        .foregroundStyle(.red)
-                        .font(.footnote)
-                }
-            }
-        }
-        .navigationTitle(Text(L10n.string("profile.changePassword", defaultValue: "Change Password")))
-        .inlineNavigationBarTitle()
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button(L10n.string("common.cancel", defaultValue: "Cancel")) { dismiss() }
-                    .disabled(isSaving)
-            }
-            ToolbarItem(placement: .confirmationAction) {
-                Button(isSaving ? L10n.string("profile.changing", defaultValue: "Changing…") : L10n.string("profile.changePassword", defaultValue: "Change")) {
-                    Task { await save() }
-                }
-                .disabled(isSaving)
-            }
-        }
-    }
-
-    private func save() async {
-        guard !currentPassword.isEmpty else {
-            error = L10n.string("profile.currentPasswordRequired", defaultValue: "Current password is required")
-            return
-        }
-        guard newPassword.count >= 10 else {
-            error = L10n.string("profile.newPasswordMin", defaultValue: "New password must be 10–256 characters with letters and numbers")
-            return
-        }
-        guard newPassword == confirmPassword else {
-            error = L10n.string("profile.passwordsMismatch", defaultValue: "The passwords don't match")
-            return
-        }
-        error = nil
-        isSaving = true
-        defer { isSaving = false }
-        do {
-            try await store.changePassword(current: currentPassword, new: newPassword)
-            toast.show(L10n.string("profile.passwordChanged", defaultValue: "Password changed"))
-            dismiss()
-        } catch {
-            self.error = error.localizedDescription
-        }
-    }
 }

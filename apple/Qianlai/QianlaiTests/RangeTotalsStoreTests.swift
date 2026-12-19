@@ -12,7 +12,7 @@ import XCTest
 /// the year-boundary window split. (Same-window stability needs no test:
 /// the key is a pure function of already-Equal values, so a same-inputs
 /// assertion could never fail.) The fetch path stays untestable
-/// (APIClient.shared is not injectable); SnapshotCacheTests covers the
+/// (the store's fetch is local-only); SnapshotCacheTests covers the
 /// persistence itself.
 final class RangeTotalsStoreTests: XCTestCase {
     /// Plain gregorian over a fixed zone, pinned so the fixture windows

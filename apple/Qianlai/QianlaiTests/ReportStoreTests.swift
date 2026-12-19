@@ -6,8 +6,8 @@
 //  notification for the loaded ledger bumps `journalEpoch` — coalesced
 //  through the shared debounce, so a notification storm still bumps once
 //  — and a notification for another ledger bumps nothing. The fetch the
-//  sink also triggers is not asserted (APIClient.shared is not
-//  injectable); only the epoch is the contract here.
+//  sink also triggers is not asserted (the store's reads are
+//  local-only); only the epoch is the contract here.
 //
 
 import XCTest
