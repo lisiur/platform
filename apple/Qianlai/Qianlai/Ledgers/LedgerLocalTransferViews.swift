@@ -72,7 +72,7 @@ struct LocalLedgerExportView: View {
                     },
                     saveContentType: { .zip },
                     footer: L10n.string(
-                        "localTransfer.export.hint",
+                        "transfer.export.hint",
                         defaultValue: "备份包含本账本全部数据（科目、流水、项目、预算与照片）。同一备份文件可用于「导入为本地账本」完整还原。"
                     ),
                     onPresent: { exportPresentation = $0 },
@@ -152,7 +152,7 @@ struct LedgerLocalImportView: View {
                     } footer: {
                         Text(
                             L10n.string(
-                                "localTransfer.import.supportedFiles",
+                                "transfer.import.supportedFiles",
                                 defaultValue: "本应用的备份包（.zip）或 data.json。备份可直接导入为新的本地账本。"
                             )
                         )
@@ -183,7 +183,7 @@ struct LedgerLocalImportView: View {
                     outcomeSections(outcome)
                 }
             }
-            .navigationTitle(L10n.string("localTransfer.import.title", defaultValue: "导入为本地账本"))
+            .navigationTitle(L10n.string("transfer.import.title", defaultValue: "导入为本地账本"))
             .inlineTitleCompat()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -243,7 +243,7 @@ struct LedgerLocalImportView: View {
                     } footer: {
                         Text(
                             L10n.string(
-                                "localTransfer.merge.supportedFiles",
+                                "transfer.merge.supportedFiles",
                                 defaultValue: "本应用的备份包（.zip）或 data.json。内容按同款语义合并进当前账本，已有的流水会自动跳过。"
                             )
                         )
@@ -274,7 +274,7 @@ struct LedgerLocalImportView: View {
                     mergeOutcomeSections(outcome)
                 }
             }
-            .navigationTitle(L10n.string("localTransfer.merge.title", defaultValue: "导入到当前账本"))
+            .navigationTitle(L10n.string("transfer.merge.title", defaultValue: "导入到当前账本"))
             .inlineTitleCompat()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -309,7 +309,7 @@ struct LedgerLocalImportView: View {
         Section {
             LabeledContent(
                 L10n.string("transfer.import.newLedger", defaultValue: "Destination"),
-                value: L10n.string("localTransfer.import.destinationValue", defaultValue: "新的本地账本（数据存本机 + iCloud）")
+                value: L10n.string("transfer.import.destinationValue", defaultValue: "新的本地账本（数据存本机 + iCloud）")
             )
         }
     }
@@ -356,7 +356,7 @@ struct LedgerLocalImportView: View {
             } footer: {
                 Text(
                     L10n.string(
-                        "localTransfer.import.confirmHint",
+                        "transfer.import.confirmHint",
                         defaultValue: "将创建一本新的本地账本，内容与文件一致。不影响既有账本。"
                     )
                 )
@@ -372,7 +372,7 @@ struct LedgerLocalImportView: View {
             LabeledContent(L10n.string("transfer.import.photos", defaultValue: "Receipts"), value: "\(outcome.createdPhotos)")
             if outcome.skippedEntries > 0 {
                 LabeledContent(
-                    L10n.string("localTransfer.import.skipped", defaultValue: "跳过（数据不完整）"),
+                    L10n.string("transfer.import.skipped", defaultValue: "跳过（数据不完整）"),
                     value: "\(outcome.skippedEntries)"
                 )
             }
@@ -399,7 +399,7 @@ struct LedgerLocalImportView: View {
         ) else { return }
         await ledgerStore.load()
         ledgerStore.setActive(outcome.ledgerId)
-        toast.show(L10n.string("localTransfer.import.success", defaultValue: "已导入为本地账本"))
+        toast.show(L10n.string("transfer.import.success", defaultValue: "已导入为本地账本"))
     }
 
     // MARK: Merge into an existing local ledger (ISSUE-477)
@@ -416,7 +416,7 @@ struct LedgerLocalImportView: View {
             )
             if summary.duplicates > 0 {
                 LabeledContent(
-                    L10n.string("localTransfer.merge.duplicates", defaultValue: "跳过（重复）"),
+                    L10n.string("transfer.merge.duplicates", defaultValue: "跳过（重复）"),
                     value: "\(summary.duplicates)"
                 )
             }
@@ -469,7 +469,7 @@ struct LedgerLocalImportView: View {
         } footer: {
             Text(
                 L10n.string(
-                    "localTransfer.merge.confirmHint",
+                    "transfer.merge.confirmHint",
                     defaultValue: "内容将合并进「%@」：流水以新编号追加，文件里已有的内容会跳过；单次提交，失败不留半合并状态。",
                     summary.targetLedgerName
                 )
@@ -481,19 +481,19 @@ struct LedgerLocalImportView: View {
     /// (跳过 N 条重复 / 跳过 M 条坏行).
     @ViewBuilder
     private func mergeOutcomeSections(_ outcome: LocalTransferStore.ImportMergeOutcome) -> some View {
-        Section(L10n.string("localTransfer.merge.done", defaultValue: "已导入")) {
+        Section(L10n.string("transfer.merge.done", defaultValue: "已导入")) {
             LabeledContent(L10n.string("transfer.import.entries", defaultValue: "Entries"), value: "\(outcome.createdEntries)")
             LabeledContent(L10n.string("transfer.import.accounts", defaultValue: "Accounts"), value: "\(outcome.createdAccounts)")
             LabeledContent(L10n.string("transfer.import.photos", defaultValue: "Receipts"), value: "\(outcome.createdPhotos)")
             if outcome.duplicateEntries > 0 {
                 LabeledContent(
-                    L10n.string("localTransfer.merge.duplicates", defaultValue: "跳过（重复）"),
+                    L10n.string("transfer.merge.duplicates", defaultValue: "跳过（重复）"),
                     value: "\(outcome.duplicateEntries)"
                 )
             }
             if outcome.skippedEntries > 0 {
                 LabeledContent(
-                    L10n.string("localTransfer.import.skipped", defaultValue: "跳过（数据不完整）"),
+                    L10n.string("transfer.import.skipped", defaultValue: "跳过（数据不完整）"),
                     value: "\(outcome.skippedEntries)"
                 )
             }
@@ -518,6 +518,6 @@ struct LedgerLocalImportView: View {
         ) != nil else { return }
         // The target's stores reload off the change broadcast the commit
         // posts; the ledger list itself is unchanged by a merge.
-        toast.show(L10n.string("localTransfer.merge.success", defaultValue: "已导入到当前账本"))
+        toast.show(L10n.string("transfer.merge.success", defaultValue: "已导入到当前账本"))
     }
 }
