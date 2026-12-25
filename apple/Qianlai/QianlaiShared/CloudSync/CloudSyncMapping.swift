@@ -23,6 +23,11 @@ import Foundation
 //                        isDefault lastEntryNo budgetExcludedAccountIds
 //                        createdAt updatedAt) + schemaVersion
 //   ledgerMember         id ledgerId userId role createdAt
+//                        + archivedAt/avatar/avatarData (ISSUE-639: the
+//                        virtual roster's archive stamp, the avatar file
+//                        reference, and the avatar bytes as an INLINE
+//                        Data field — thumbnails ride far below the
+//                        record budget, so no CKAsset/attachment row)
 //   bookAccount          id ledgerId name code type sortOrder parentId
 //                        status icon flags meta realAccountId createdAt
 //                        updatedAt
@@ -172,28 +177,50 @@ nonisolated enum CloudSyncMapping {
 
     // MARK: - ledgerMember
 
-    static func encode(_ row: LocalLedgerMemberRow, zoneID: CKRecordZone.ID) -> CKRecord {
+    /// Encodes one member row. `archivedAt` rides a native Date field,
+    /// `avatar` the file name; `avatarData` (ISSUE-639's inline-Data
+    /// carrier — thumbnails are an order of magnitude below the record
+    /// budget, so no CKAsset and no separate deletion queue) carries the
+    /// `LocalAvatarStore` bytes when the caller loaded them. A nil
+    /// avatarData NILs the cloud field — an avatar removal stays removed
+    /// (the merged field-mirror rule).
+    static func encode(
+        _ row: LocalLedgerMemberRow, zoneID: CKRecordZone.ID, avatarData: Data? = nil
+    ) -> CKRecord {
         let record = CKRecord(recordType: RecordType.ledgerMember, recordID: recordID(row.id, zoneID: zoneID))
         stampSchemaVersion(record)
         set(record, "ledgerId", row.ledgerId)
         set(record, "userId", row.userId)
         set(record, "role", row.role)
         set(record, "createdAt", LocalValues.date(fromTimestamp: row.createdAt))
+        set(record, "archivedAt", row.archivedAt.flatMap { LocalValues.date(fromTimestamp: $0) })
+        set(record, "avatar", row.avatar)
+        record["avatarData"] = avatarData
         return record
     }
 
-    static func decodeLedgerMember(_ record: CKRecord) -> LocalLedgerMemberRow? {
+    /// Decodes one member record. The avatar bytes ride `avatarData` —
+    /// the caller (applyByType) writes them to `LocalAvatarStore` and
+    /// lands the row with the reference; a record without bytes keeps
+    /// whatever reference it names (the bytes may already be local).
+    static func decodeLedgerMember(
+        _ record: CKRecord
+    ) -> (row: LocalLedgerMemberRow, avatarData: Data?)? {
         guard let id = record.recordID.recordName as String?,
               let ledgerId = string(record, "ledgerId"),
               let userId = string(record, "userId")
         else { return nil }
-        return LocalLedgerMemberRow(
+        let row = LocalLedgerMemberRow(
             id: id,
             ledgerId: ledgerId,
             userId: userId,
             role: string(record, "role") ?? "owner",
-            createdAt: timestampString(record, "createdAt") ?? LocalValues.timestamp(from: Date())
+            createdAt: timestampString(record, "createdAt") ?? LocalValues.timestamp(from: Date()),
+            archivedAt: timestampString(record, "archivedAt"),
+            avatar: string(record, "avatar")
         )
+        let data = record["avatarData"] as? Data
+        return (row, data)
     }
 
     // MARK: - bookAccount

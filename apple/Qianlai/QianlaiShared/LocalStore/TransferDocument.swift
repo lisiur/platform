@@ -52,6 +52,13 @@ nonisolated enum TransferFormat {
     /// The lossless document entry (zip.ts `DOCUMENT_ENTRY`).
     static let documentEntry = "data.json"
 
+    /// The `members/` prefix inside the archive (ISSUE-639): member
+    /// avatar thumbnails, entry names matching the `TransferMember`'s
+    /// `avatarFile` references. Local-only extension — the server's
+    /// importer ignores unknown zip entries the same way it ignores
+    /// `ledger.xlsx`.
+    static let memberAvatarPrefix = "members/"
+
     /// MIME types a photo receipt may carry (attachment.service
     /// `PHOTO_MEDIA_TYPES`).
     static let photoMediaTypes: Set<String> = [
@@ -318,6 +325,13 @@ nonisolated struct TransferMember: Codable, Equatable {
     var role: String
     var isVirtual: Bool
     var createdAt: String
+    /// ISSUE-639: the archive stamp (ISO instant) and the avatar's file
+    /// name inside the zip's `members/` entries. Both optional and BOTH
+    /// omitted on encode when nil — older documents decode unchanged, the
+    /// format version stays put, and the upgrade-to-cloud export omits
+    /// them entirely (the cloud member face is untouched).
+    var archivedAt: String?
+    var avatarFile: String?
 }
 
 /// `kind`: `year` / `month` / `category` (schema enum). `month` rows
@@ -618,7 +632,7 @@ nonisolated extension TransferProject {
 }
 
 nonisolated extension TransferMember {
-    enum CodingKeys: String, CodingKey { case key, name, email, role, isVirtual, createdAt }
+    enum CodingKeys: String, CodingKey { case key, name, email, role, isVirtual, createdAt, archivedAt, avatarFile }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -628,6 +642,8 @@ nonisolated extension TransferMember {
         role = try c.decodeIfPresent(String.self, forKey: .role) ?? "viewer"
         isVirtual = try c.decodeIfPresent(Bool.self, forKey: .isVirtual) ?? false
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        archivedAt = try c.decodeIfPresent(String.self, forKey: .archivedAt)
+        avatarFile = try c.decodeIfPresent(String.self, forKey: .avatarFile)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -638,6 +654,10 @@ nonisolated extension TransferMember {
         try c.encode(role, forKey: .role)
         try c.encode(isVirtual, forKey: .isVirtual)
         try c.encode(createdAt, forKey: .createdAt)
+        // Optional + omitted-when-nil: older readers (the server's
+        // importer) never see a key they don't know.
+        if let archivedAt { try c.encode(archivedAt, forKey: .archivedAt) }
+        if let avatarFile { try c.encode(avatarFile, forKey: .avatarFile) }
     }
 }
 

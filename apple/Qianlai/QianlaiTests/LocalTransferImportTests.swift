@@ -312,8 +312,7 @@ final class LocalTransferImportTests: XCTestCase {
         XCTAssertEqual(ledger?.name, "云上的账本 (2)")
     }
 
-    func testRoundTripExportImportExportIsContentStable() async throws {
-        // AC8.1's core: backup → restore → backup again, the content
+    func testRoundTripExportImportExportIsContentStable() async throws {        // AC8.1's core: backup → restore → backup again, the content
         // matches (ids regenerate, but the document's content tree —
         // accounts/entries/projects/budgets/photos — compares equal).
         let database = try makeDatabase()
@@ -364,6 +363,101 @@ final class LocalTransferImportTests: XCTestCase {
         }
         XCTAssertEqual(secondDocument.budgets.map(budgetKey), firstDocument.budgets.map(budgetKey))
         XCTAssertEqual(secondDocument.projects.count, firstDocument.projects.count)
+    }
+
+    /// The roster rides the import (ISSUE-639): members carrying the
+    /// archive stamp and avatar references land archived with their bytes
+    /// written under the new row's canonical name — and a document
+    /// WITHOUT those fields (an older export) imports plain active
+    /// faceless members.
+    func testImportLandsArchivedMembersWithAvatarsAndRoundTrips() async throws {
+        let database = try makeDatabase()
+        let avatarBytes = Data("member-avatar-jpeg".utf8)
+        let memberRowId = "src-member-row"
+        let memberKey = "member-alice"
+        let avatarFile = LocalAvatarStore.fileName(memberRowId: memberRowId)
+        let document = LedgerExportDocument(
+            formatVersion: 1,
+            exportedAt: "2026-03-01T03:20:00.000Z",
+            timezoneOffsetMinutes: 480,
+            ledger: TransferLedger(
+                key: "roster-ledger", name: "名册来源", description: nil,
+                currency: "CNY", status: "active", isDefault: false,
+                createdAt: "2026-01-01T00:00:00.000Z"
+            ),
+            budgetExcludedAccountKeys: [],
+            accounts: [
+                TransferAccount(
+                    key: "srv-asset", name: nil, code: "defaultAccount",
+                    type: "asset", parentKey: nil, sortOrder: 5, icon: nil,
+                    status: "active", flags: [], meta: nil, realAccountKey: nil
+                ),
+                TransferAccount(
+                    key: "srv-food", name: "餐饮", code: "food", type: "expense",
+                    parentKey: nil, sortOrder: 200, icon: nil, status: "active",
+                    flags: [], meta: nil, realAccountKey: nil
+                ),
+            ],
+            entries: [],
+            projects: [],
+            members: [
+                TransferMember(
+                    key: ownerId, name: "机主", email: nil, role: "owner",
+                    isVirtual: false, createdAt: "2026-01-01T00:00:00.000Z"
+                ),
+                TransferMember(
+                    key: memberKey, name: "爱丽丝", email: nil, role: "viewer",
+                    isVirtual: true, createdAt: "2026-01-01T00:00:00.000Z",
+                    archivedAt: "2026-02-01T00:00:00.000Z", avatarFile: avatarFile
+                ),
+                // A member WITHOUT the roster fields (an older export's
+                // shape): plain active faceless import.
+                TransferMember(
+                    key: "member-bob", name: "鲍勃", email: nil, role: "viewer",
+                    isVirtual: true, createdAt: "2026-01-01T00:00:00.000Z"
+                ),
+            ],
+            budgets: [],
+            realAccounts: [],
+            preferences: []
+        )
+        let source = LocalTransferImport.Source(
+            document: document,
+            photos: [:],
+            avatars: [avatarFile: avatarBytes],
+            kind: "archive"
+        )
+        let importer = LocalTransferImport(database: database)
+        let (ledgerId, resolution) = try await importer.importAsLocalLedger(
+            source: source, nameOverride: nil, ownerId: ownerId
+        )
+        // Alice + Bob: the owner person resolves onto the install
+        // identity (no second row), the two members land as rows.
+        XCTAssertEqual(resolution.createdPeople, 2)
+
+        let rows = try await database.writer.read { db in
+            try LocalLedgerMemberRow
+                .filter(Column("ledger_id") == ledgerId)
+                .fetchAll(db)
+        }
+        let alice = try XCTUnwrap(rows.first { $0.userId == memberKey })
+        XCTAssertEqual(alice.archivedAt, "2026-02-01T00:00:00.000Z", "the archive stamp lands with the row")
+        XCTAssertEqual(LocalAvatarStore().data(fileName: alice.avatar ?? ""), avatarBytes, "the avatar bytes land under the new row's canonical name")
+        let bob = try XCTUnwrap(rows.first { $0.userId == "member-bob" })
+        XCTAssertNil(bob.archivedAt)
+        XCTAssertNil(bob.avatar, "a pre-roster document imports faceless")
+
+        // The round trip: export → import → export, the member tree
+        // compares equal (name/role/archived/avatar bytes).
+        let export = LocalTransferExport(database: database)
+        let firstZip = try await export.backupZip(ledgerId: ledgerId, includePhotos: true, timezoneOffsetMinutes: 480)
+        let roundSource = try LocalTransferImport.readSource(data: firstZip, fileName: "backup.zip")
+        let secondDocument = roundSource.document
+        let roundAlice = try XCTUnwrap(secondDocument.members.first { $0.key == memberKey })
+        XCTAssertEqual(roundAlice.archivedAt, alice.archivedAt)
+        XCTAssertEqual(roundAlice.avatarFile, alice.avatar)
+        let roundAvatarBytes = try XCTUnwrap(roundSource.avatars[roundAlice.avatarFile ?? ""])
+        XCTAssertEqual(roundAvatarBytes, avatarBytes, "the bytes survive the round trip")
     }
 
     // MARK: - Merge into an existing local ledger (ISSUE-477)

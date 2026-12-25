@@ -931,6 +931,65 @@ extension CloudSyncTests {
         XCTAssertEqual(rows.first { $0.userId == "device-b" }?.role, "member")
     }
 
+    /// The archived roster row + inline avatar bytes (ISSUE-639): encode
+    /// carries archivedAt (Date), avatar (file name) and avatarData
+    /// (Data); applying it on the other device lands the row ARCHIVED
+    /// with the bytes written under the referenced name, and a replay is
+    /// still a no-op — per-recordName idempotence, one row, same bytes.
+    func testLedgerMemberArchiveAndAvatarApplyIdempotently() async throws {
+        let database = try makeDatabase()
+        let ledgerRepository = LocalLedgerRepository(database: database)
+        let ledger = try await ledgerRepository.create(
+            name: "头像同步账本", description: nil, currency: "CNY",
+            seedStarterAccounts: false, ownerId: "device-a"
+        )
+        let memberZone = CKRecordZone.ID(
+            zoneName: CloudSyncOutbox.ledgerZone(ledger.id), ownerName: CKCurrentUserDefaultName
+        )
+        let archivedAt = LocalValues.timestamp(from: Date(timeIntervalSince1970: 1_760_000_000))
+        let member = LocalLedgerMemberRow(
+            id: "member-archived", ledgerId: ledger.id, userId: "member-b",
+            role: "viewer", createdAt: archivedAt,
+            archivedAt: archivedAt,
+            avatar: LocalAvatarStore.fileName(memberRowId: "member-archived")
+        )
+        let avatarBytes = Data("avatar-jpeg".utf8)
+        let record = CloudSyncMapping.encode(member, zoneID: memberZone, avatarData: avatarBytes)
+
+        for _ in 0..<2 {
+            try await database.writer.write { db in
+                try CloudSyncEngine.applyRecord(record, db: db, tombstones: [])
+            }
+        }
+        let rows = try await database.writer.read { db in
+            try LocalLedgerMemberRow
+                .filter(Column("ledger_id") == ledger.id)
+                .fetchAll(db)
+        }
+        let landed = try XCTUnwrap(rows.first { $0.userId == "member-b" })
+        XCTAssertEqual(landed.archivedAt, archivedAt, "the archive stamp rides the record")
+        XCTAssertEqual(landed.avatar, LocalAvatarStore.fileName(memberRowId: landed.id))
+        XCTAssertEqual(LocalAvatarStore().data(fileName: landed.avatar ?? ""), avatarBytes, "the inline bytes landed on disk")
+        XCTAssertEqual(rows.count, 2, "the replay added nothing")
+
+        // The cleared-avatar record (nil reference): applying it removes
+        // the local file and the reference — a remote clearing stays
+        // cleared.
+        let cleared = LocalLedgerMemberRow(
+            id: "member-archived", ledgerId: ledger.id, userId: "member-b",
+            role: "viewer", createdAt: archivedAt, archivedAt: archivedAt, avatar: nil
+        )
+        let clearedRecord = CloudSyncMapping.encode(cleared, zoneID: memberZone)
+        try await database.writer.write { db in
+            try CloudSyncEngine.applyRecord(clearedRecord, db: db, tombstones: [])
+        }
+        let afterClear = try await database.writer.read { db in
+            try LocalLedgerMemberRow.fetchOne(db, key: "member-archived")
+        }
+        XCTAssertNil(afterClear?.avatar)
+        XCTAssertNil(LocalAvatarStore().data(fileName: LocalAvatarStore.fileName(memberRowId: "member-archived")), "the cleared file went with the record")
+    }
+
     /// The 对端补回 chain at the seams that exist: a MEMBER-ONLY fetched
     /// batch — just the second device's roster row landing on this
     //  device — (a) posts exactly one data-change notification for its

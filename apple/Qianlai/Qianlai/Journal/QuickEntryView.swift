@@ -241,19 +241,37 @@ struct QuickEntryView: View {
     /// Who can be tagged on this entry. When the entry targets a project,
     /// that project's whole membership is eligible — including project
     /// people, whose only membership is the project row. Personal entries
-    /// fall back to the ledger roster (the install identity alone).
+    /// fall back to the ledger roster's ACTIVE members (ISSUE-639:
+    /// archived members are excluded from new assignments). When editing,
+    /// the entry's stored participants join the list even if archived (or
+    /// gone from the roster) — the edit form echoes them back and the
+    /// stored-echo exemption keeps the entry editable with its history
+    /// intact.
     private var participantCandidates: [EntryPerson] {
         if let projectId = draft.projectId,
            let project = ledgerProjects.first(where: { $0.id == projectId }) {
             return project.members.map(\.entryPerson)
         }
-        return memberStore.members.map(\.entryPerson)
+        var people = memberStore.members.map(\.entryPerson)
+        if let entry = editedEntry {
+            let known = Set(people.map(\.userId))
+            for participant in entry.participants ?? [] where !known.contains(participant.userId) {
+                people.append(EntryPerson(
+                    userId: participant.userId,
+                    displayName: participant.user?.name ?? participant.userId,
+                    avatarFile: participant.user?.avatar
+                ))
+            }
+        }
+        return people
     }
 
-    /// Who can be named as the payer: any ledger member — the recorder is
-    /// not always the person who fronted the money — plus, for a project
-    /// entry, that project's outsiders (they can front their project's
-    /// spending without being ledger members).
+    /// Who can be named as the payer: any ACTIVE ledger member — the
+    /// recorder is not always the person who fronted the money — plus,
+    /// for a project entry, that project's outsiders (they can front
+    /// their project's spending without being ledger members). The
+    /// edited entry's stored payer joins even if archived: echoing
+    /// history back must not render blank.
     private var payerCandidates: [EntryPerson] {
         var people = memberStore.members.map(\.entryPerson)
         if let projectId = draft.projectId,
@@ -264,6 +282,14 @@ struct QuickEntryView: View {
                     .filter { !known.contains($0.userId) }
                     .map(\.entryPerson)
             )
+        }
+        if let entry = editedEntry, let paidById = entry.paidById,
+           !people.contains(where: { $0.userId == paidById }) {
+            people.append(EntryPerson(
+                userId: paidById,
+                displayName: entry.paidBy?.name ?? paidById,
+                avatarFile: entry.paidBy?.avatar
+            ))
         }
         return people
     }
@@ -511,7 +537,9 @@ struct QuickEntryView: View {
         .sheet(isPresented: $isParticipantsPresented) {
             ParticipantSelectionView(
                 members: participantCandidates,
-                selection: $draft.participants
+                selection: $draft.participants,
+                ledger: ledger,
+                memberStore: memberStore
             )
         }
         .sheet(isPresented: $isLocationPickerPresented) {

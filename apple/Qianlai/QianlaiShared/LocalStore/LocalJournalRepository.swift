@@ -375,9 +375,13 @@ nonisolated final class LocalJournalRepository {
     // MARK: - Assembly
 
     /// Rows → domain `JournalEntry`s with lines (account refs one parent
-    /// level deep), participants, project ref, location, and the list
-    /// endpoint's `memberSharesCents` attachment. Local creator/payer/
-    /// participant ids render through the local identity's ref.
+    /// level deep), participants, project ref, and the list endpoint's
+    /// `memberSharesCents` attachment. Creator/payer/participant ids
+    /// resolve through the roster's single resolution point (ISSUE-639):
+    /// real names off the member-name side table, avatar file references
+    /// off the roster rows, the install identity always「我」 — entry
+    /// rows, the detail page, and the historical payer inherit the truth
+    /// for free.
     func assemble(
         _ rows: [LocalJournalEntryRow],
         ledgerId: String,
@@ -406,9 +410,12 @@ nonisolated final class LocalJournalRepository {
                     arguments: StatementArguments(projectIds)
                 ).map { ($0.id, $0) }
             )
-        let memberUserIds = try Set(String.fetchAll(
-            db, sql: "SELECT user_id FROM qianlai_ledger_member WHERE ledger_id = ?", arguments: [ledgerId]
-        ))
+        let members = try LocalMemberRepository.roster(ledgerId: ledgerId, db: db)
+        let memberResolver = LocalMemberRepository.makeResolver(
+            roster: members,
+            names: try LocalMemberNameRow.fetchAll(db)
+        )
+        let memberUserIds = Set(members.map(\.userId))
 
         let linesByEntry = Dictionary(grouping: lineRows, by: \.entryId)
         let participantsByEntry = Dictionary(grouping: participantRows, by: \.entryId)
@@ -449,7 +456,7 @@ nonisolated final class LocalJournalRepository {
                 )
             }
             let participants = (participantsByEntry[row.id] ?? []).map { participant in
-                EntryParticipant(id: participant.id, userId: participant.userId, user: LocalIdentity.userRef(id: participant.userId))
+                EntryParticipant(id: participant.id, userId: participant.userId, user: memberResolver.userRef(for: participant.userId))
             }
             let attachmentRefs = (attachmentsByEntry[row.id] ?? []).map(\.ref)
             let projectRef = row.projectId.flatMap { id in
@@ -477,9 +484,9 @@ nonisolated final class LocalJournalRepository {
                 guestCreated: row.guestCreated,
                 excludedFromBudget: row.excludedFromBudget,
                 createdById: row.createdById,
-                createdBy: row.createdById.map { LocalIdentity.userRef(id: $0) },
+                createdBy: row.createdById.map { memberResolver.userRef(for: $0) },
                 paidById: row.paidById,
-                paidBy: row.paidById.map { LocalIdentity.userRef(id: $0) },
+                paidBy: row.paidById.map { memberResolver.userRef(for: $0) },
                 createdAt: LocalValues.date(fromTimestamp: row.createdAt) ?? .distantPast,
                 projectId: row.projectId,
                 project: projectRef,

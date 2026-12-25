@@ -127,6 +127,29 @@ nonisolated enum LocalJournalValidation {
         return deduped
     }
 
+    /// The update path's participant resolution (ISSUE-639's stored-echo
+    /// exemption, mirroring `paidByIdForUpdate`'s existing precedent): a
+    /// participant set IDENTICAL to the entry's stored one is kept
+    /// WITHOUT the roster check — echoing history back is not a
+    /// reassignment, so an entry carrying an archived member's reference
+    /// (or any id outside the current active roster) keeps being
+    /// editable with its history intact. A different explicit set is
+    /// roster-checked like create — new assignments must land on active
+    /// members; nil (or empty) clears (unchanged semantics).
+    static func participantsForUpdate(
+        _ participantUserIds: [String]?,
+        storedParticipantIds: [String]?,
+        roster: Set<String>
+    ) throws -> [String]? {
+        guard let participantUserIds else { return nil }
+        if participantUserIds.isEmpty { return nil }
+        let stored = Set(storedParticipantIds ?? [])
+        if Set(participantUserIds) == stored && !stored.isEmpty {
+            return Array(stored)
+        }
+        return try participants(participantUserIds, roster: roster)
+    }
+
     /// `resolvePaidById`: explicit payer on the roster, nil falls back to
     /// the creator.
     static func paidById(

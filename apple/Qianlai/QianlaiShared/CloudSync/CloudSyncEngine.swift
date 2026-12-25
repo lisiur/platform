@@ -757,7 +757,15 @@ final class CloudSyncEngine: NSObject {
         case CloudSyncMapping.RecordType.ledger:
             record = try? LocalLedgerRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
         case CloudSyncMapping.RecordType.ledgerMember:
-            record = try? LocalLedgerMemberRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
+            guard let row = try? LocalLedgerMemberRow.fetchOne(db, key: recordName) else {
+                record = nil
+                break
+            }
+            // The avatar bytes ride inline (ISSUE-639): load the file the
+            // row references; nil (no avatar / missing file) clears the
+            // field per the mirror rule.
+            let avatarData = row.avatar.flatMap { LocalAvatarStore().data(fileName: $0) }
+            record = CloudSyncMapping.encode(row, zoneID: zoneID, avatarData: avatarData)
         case CloudSyncMapping.RecordType.bookAccount:
             record = try? LocalBookAccountRow.fetchOne(db, key: recordName).map { CloudSyncMapping.encode($0, zoneID: zoneID) }
         case CloudSyncMapping.RecordType.journalEntry:
@@ -890,7 +898,21 @@ final class CloudSyncEngine: NSObject {
                 CloudSyncEngine.logLine("applied ledger record: \(row.id) name=\(row.name)")
             }
         case CloudSyncMapping.RecordType.ledgerMember:
-            if let row = CloudSyncMapping.decodeLedgerMember(record) { try row.save(db) }
+            if let (row, avatarData) = CloudSyncMapping.decodeLedgerMember(record) {
+                // The avatar bytes land BEFORE the row (the attachment
+                // rule): bytes go under the referenced name best-effort —
+                // a failed write keeps the row landing (the reference is
+                // inert without its file: the display falls back to the
+                // initial circle, and the bytes ride the next delivery of
+                // this record). A cleared reference (nil avatar on the
+                // record) removes the local file with it.
+                if let avatarData, let fileName = row.avatar {
+                    try? LocalAvatarStore().write(fileName: fileName, data: avatarData)
+                } else if row.avatar == nil {
+                    LocalAvatarStore().remove(fileName: LocalAvatarStore.fileName(memberRowId: row.id))
+                }
+                try row.save(db)
+            }
         case CloudSyncMapping.RecordType.bookAccount:
             if let row = CloudSyncMapping.decodeBookAccount(record) { try row.save(db) }
         case CloudSyncMapping.RecordType.journalEntry:

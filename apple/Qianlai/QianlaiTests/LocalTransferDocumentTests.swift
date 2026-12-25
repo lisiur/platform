@@ -439,6 +439,68 @@ final class LocalTransferDocumentTests: XCTestCase {
         XCTAssertEqual(entries.map(\.name), [TransferFormat.documentEntry])
     }
 
+    // MARK: - The roster fields (ISSUE-639)
+
+    /// A ledger whose roster carries an archived virtual member with an
+    /// avatar: the backup export names the archive stamp and the avatar
+    /// file, the zip carries the bytes under `members/`, the no-photos
+    /// export drops the bytes (the declared degradation), and the upgrade
+    /// remap omits the roster fields wholesale.
+    func testRosterArchiveAndAvatarRideBackupAndZipButNotUpgrade() async throws {
+        let database = try LocalDatabase(inMemory: true)
+        let ledgerRepository = LocalLedgerRepository(database: database)
+        let created = try await ledgerRepository.create(
+            name: "名册账本", description: nil, currency: "CNY",
+            seedStarterAccounts: false, ownerId: ownerId, now: fixedNow
+        )
+        let avatarBytes = Data("avatar-jpeg-bytes".utf8)
+        let members = LocalMemberRepository(database: database)
+        let member = try await members.add(
+            ledgerId: created.id, name: "档案成员", avatarData: avatarBytes,
+            now: fixedNow
+        )
+        try await members.archive(memberRowId: member.id, now: fixedNow.addingTimeInterval(60))
+        let export = LocalTransferExport(database: database)
+
+        let document = try await export.document(
+            ledgerId: created.id, timezoneOffsetMinutes: 480, now: fixedNow
+        )
+        let exported = try XCTUnwrap(document.members.first { $0.key == member.userId })
+        XCTAssertEqual(exported.role, "viewer")
+        XCTAssertNotNil(exported.archivedAt, "the archive stamp travels")
+        XCTAssertEqual(exported.avatarFile, LocalAvatarStore.fileName(memberRowId: member.id))
+
+        let zip = try await export.backupZip(
+            ledgerId: created.id, includePhotos: true, timezoneOffsetMinutes: 480, now: fixedNow
+        )
+        let entries = try LocalZipArchive.readEntries(from: zip)
+        let avatarEntry = entries.first {
+            $0.name == TransferFormat.memberAvatarPrefix + LocalAvatarStore.fileName(memberRowId: member.id)
+        }
+        XCTAssertEqual(avatarEntry?.data, avatarBytes, "the avatar bytes ride under members/")
+
+        // The no-photos export: the roster stays, the avatar files don't —
+        // the import falls back to the initial circle (the declared
+        // degradation).
+        let bareZip = try await export.backupZip(
+            ledgerId: created.id, includePhotos: false, timezoneOffsetMinutes: 480, now: fixedNow
+        )
+        let bareEntries = try LocalZipArchive.readEntries(from: bareZip)
+        XCTAssertFalse(bareEntries.contains { $0.name.hasPrefix(TransferFormat.memberAvatarPrefix) })
+
+        // The upgrade remap omits the roster fields (the cloud member face
+        // is untouched).
+        let upgraded = try await export.document(
+            ledgerId: created.id,
+            timezoneOffsetMinutes: 480,
+            remap: .init(fromUserId: ownerId, toKey: "user-1", toName: "签署人", toEmail: "user-1@example.com"),
+            now: fixedNow
+        )
+        let upgradedMember = try XCTUnwrap(upgraded.members.first { $0.key == member.userId })
+        XCTAssertNil(upgradedMember.archivedAt, "the upgrade export omits the archive stamp")
+        XCTAssertNil(upgradedMember.avatarFile, "the upgrade export omits the avatar reference")
+    }
+
     // MARK: - Format helpers
 
     func testPhotoFileNameMatchesServerRule() {

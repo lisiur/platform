@@ -249,7 +249,14 @@ nonisolated final class LocalTransferExport {
                     // Only the owner row is a real person locally; imported
                     // members re-resolve server-side by email/name.
                     isVirtual: !isOwnerRow,
-                    createdAt: memberRow.createdAt
+                    createdAt: memberRow.createdAt,
+                    // ISSUE-639: the local roster's archive stamp and avatar
+                    // file ride along — EXCEPT on the upgrade-to-cloud path
+                    // (remap ≠ nil), where the cloud member face is untouched
+                    // (the hard boundary) and both fields are omitted; older
+                    // readers decode documents without them either way.
+                    archivedAt: remap == nil ? memberRow.archivedAt : nil,
+                    avatarFile: remap == nil ? memberRow.avatar : nil
                 )
             }
             // The upgrade remap can collapse two member rows onto one key
@@ -331,10 +338,14 @@ nonisolated final class LocalTransferExport {
 
     // MARK: - Backup archive (T3.4)
 
-    /// The backup archive: `data.json` + `photos/*`, the exact shape the
-    /// server's export zip carries (zip.ts). Photos ride STORE — image
-    /// bytes are already compressed. `remap` carries the upgrade path's
-    /// identity swap (C8's one moment of change).
+    /// The backup archive: `data.json` + `photos/*` + `members/*` (the
+    /// member avatars, ISSUE-639), the exact shape the server's export zip
+    /// carries (zip.ts) plus the local roster extension. Photos and
+    /// avatars ride STORE — image bytes are already compressed — and both
+    /// honor the same `includePhotos` switch (a no-photos export carries a
+    /// roster without avatar files; the import falls back to the initial
+    /// circle — the declared degradation). `remap` carries the upgrade
+    /// path's identity swap (C8's one moment of change).
     func backupZip(
         ledgerId: String,
         includePhotos: Bool,
@@ -358,8 +369,27 @@ nonisolated final class LocalTransferExport {
             for photo in try await photos(ledgerId: document.ledger.key) {
                 entries.append(LocalZipArchive.WriteEntry(name: photo.name, data: photo.data, store: true))
             }
+            for avatar in memberAvatars(document: document) {
+                entries.append(LocalZipArchive.WriteEntry(name: avatar.name, data: avatar.data, store: true))
+            }
         }
         return LocalZipArchive.archive(entries)
+    }
+
+    /// The member avatar bytes, named as the document references them
+    /// (`members/<avatarFile>`). Deduped — members share no files (the
+    /// canonical name is per roster row), but the guard costs nothing.
+    private func memberAvatars(document: LedgerExportDocument) -> [(name: String, data: Data)] {
+        let avatars = LocalAvatarStore()
+        var seen = Set<String>()
+        var result: [(name: String, data: Data)] = []
+        for member in document.members {
+            guard let file = member.avatarFile, seen.insert(file).inserted,
+                  let data = avatars.data(fileName: file)
+            else { continue }
+            result.append((name: TransferFormat.memberAvatarPrefix + file, data: data))
+        }
+        return result
     }
 
     /// The receipt bytes, named as the document references them
