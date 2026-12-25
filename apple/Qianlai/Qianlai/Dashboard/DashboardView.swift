@@ -44,6 +44,9 @@ struct DashboardView: View {
     /// list's lazy topContent row, where a navigationDestination would be
     /// ignored.
     @State private var isShowingSyncDiagnostics = false
+    /// The roster management page (the members entry row's push) —
+    /// page-owned for the same lazy-container contract.
+    @State private var isShowingMembers = false
     /// The stats component's payloads (overview, daily, categories), one
     /// windowed store for this surface. Caller-owned so the page's
     /// pull-to-refresh reloads the same store the cards read. Seeded at
@@ -260,6 +263,11 @@ struct DashboardView: View {
         }
         .navigationDestination(isPresented: $isShowingSyncDiagnostics) {
             SyncDiagnosticsView()
+        }
+        .navigationDestination(isPresented: $isShowingMembers) {
+            if let ledger = ledgerStore.activeLedger {
+                MemberManageView(ledger: ledger, memberStore: memberStore)
+            }
         }
         .navigationDestination(isPresented: $isShowingCategoryDetail) {
             CategoryBudgetDetailView()
@@ -600,12 +608,40 @@ struct DashboardView: View {
         }
     }
 
+    /// The roster's entry row (ISSUE-639): the ledger info band's
+    ///「成员」line beside the sync banner — the management page's front
+    /// door for this tab. The push flag is page-owned (the row sits in
+    /// the entry list's lazy topContent row, where a navigationDestination
+    /// would be ignored).
+    private var membersEntryRow: some View {
+        Button {
+            isShowingMembers = true
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "person.2")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                Text(L10n.string("members.title", defaultValue: "成员"))
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(Color.cardSurface, in: RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(L10n.string("members.title", defaultValue: "成员")))
+    }
+
     /// Current-month title, the merged budget overview card, and the
     /// reusable stats component's (headless) data mount — laid out by the
     /// shared summary chrome (the screenshot harness stacks the same way,
     /// so the spacings can't drift between the two).
-    private func monthSummary(_ ledger: QianlaiLedger) -> some View {
-        dashboardSummaryStack(
+    private func monthSummary(_ ledger: QianlaiLedger) -> some View {        dashboardSummaryStack(
             title: AppDates.formatMonthTitle(.current, locale: locale),
             trailing: { headerControls }
         ) {
@@ -615,6 +651,10 @@ struct DashboardView: View {
             // to say (see its own doc comment). Every ledger is a local
             // one now, so the banner is unconditional.
             LocalLedgerSyncBanner(onOpen: { isShowingSyncDiagnostics = true })
+            // The roster's entry row (ISSUE-639): the ledger info area's
+            //「成员」line, the same band as the iCloud status card —
+            // the management page's front door for this tab.
+            membersEntryRow
             // The overview card rides directly under the month header:
             // the stats block (expense hero + income/net) is its top
             // section, the budget sections render from the report

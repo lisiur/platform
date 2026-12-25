@@ -93,10 +93,10 @@ nonisolated final class LocalJournalWriteRepository {
                 .fetchAll(db)
             let accounts = accountRows.map(\.domainAccount)
             let lines = try LocalJournalValidation.lines(draft.lines, accounts: accounts)
-            let rosterUserIds = Set(try String.fetchAll(
-                db, sql: "SELECT user_id FROM qianlai_ledger_member WHERE ledger_id = ?",
-                arguments: [ledgerId]
-            ))
+            // NEW assignments must land on ACTIVE members only (ISSUE-639):
+            // archived members stay in the roster for their history but no
+            // new entry may tag them.
+            let rosterUserIds = try LocalMemberRepository.activeUserIds(ledgerId: ledgerId, db: db)
             let participants = try LocalJournalValidation.participants(draft.participantUserIds, roster: rosterUserIds)
             let paidById = try LocalJournalValidation.paidById(draft.paidByUserId, creatorId: creatorId, roster: rosterUserIds)
             let memo = try LocalJournalValidation.memo(draft.memo)
@@ -304,11 +304,21 @@ nonisolated final class LocalJournalWriteRepository {
                 .filter(Column("ledger_id") == ledgerId)
                 .fetchAll(db)
             let lines = try LocalJournalValidation.lines(draft.lines, accounts: accountRows.map(\.domainAccount))
-            let rosterUserIds = Set(try String.fetchAll(
-                db, sql: "SELECT user_id FROM qianlai_ledger_member WHERE ledger_id = ?",
-                arguments: [ledgerId]
-            ))
-            let participants = try LocalJournalValidation.participants(draft.participantUserIds, roster: rosterUserIds)
+            // Same active-roster rule as create (ISSUE-639), plus the
+            // stored-echo exemption for the participant set: an edit
+            // echoing the entry's OWN participants back keeps them even
+            // when one has since been archived (or otherwise left the
+            // active roster) — echoing history is not a reassignment.
+            let rosterUserIds = try LocalMemberRepository.activeUserIds(ledgerId: ledgerId, db: db)
+            let storedParticipantIds = (try? String.fetchAll(
+                db, sql: "SELECT user_id FROM qianlai_journal_entry_participant WHERE entry_id = ?",
+                arguments: [entryId]
+            )) ?? []
+            let participants = try LocalJournalValidation.participantsForUpdate(
+                draft.participantUserIds,
+                storedParticipantIds: storedParticipantIds,
+                roster: rosterUserIds
+            )
             // The payer's update branches (the server's paidByIdUpdate,
             // missing locally until now): echoing the STORED payer back is
             // kept WITHOUT the roster check — that echo is not a

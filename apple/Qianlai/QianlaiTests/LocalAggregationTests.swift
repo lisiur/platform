@@ -10,6 +10,7 @@
 //  hand-turned answer.
 //
 
+import GRDB
 import XCTest
 @testable import Qianlai
 
@@ -565,6 +566,108 @@ final class LocalAggregationTests: XCTestCase {
                 ).insert(db)
             }
         }
+    }
+
+    // MARK: - Real-name & avatar resolution (ISSUE-639)
+
+    /// The display chain resolves through the single point: an ARCHIVED
+    /// member keeps their turnover row and renders their real name (the
+    /// roster row survives the archive); the avatar file reference rides
+    /// the row; the entry assemble carries both into the user refs.
+    func testTurnoverAndAssembleResolveArchivedMemberRealNames() async throws {
+        let day = try XCTUnwrap(LocalValues.date(fromTimestamp: "2026-01-15T03:00:00.000Z"))
+        let database = try makeDatabase()
+        let timestamp = LocalValues.timestamp(from: day)
+        let archivedUserId = "member-alice"
+        try await database.writer.write { db in
+            try LocalLedgerRow(
+                id: "ledger", ownerId: "u1", name: "账本", description: nil,
+                currency: "CNY", status: "active", isDefault: false, lastEntryNo: 1,
+                budgetExcludedAccountIds: "[]",
+                createdAt: timestamp,
+                updatedAt: timestamp
+            ).insert(db)
+            try LocalLedgerMemberRow(
+                id: "m1", ledgerId: "ledger", userId: "u1", role: "owner",
+                createdAt: timestamp
+            ).insert(db)
+            try LocalLedgerMemberRow(
+                id: "m2", ledgerId: "ledger", userId: archivedUserId, role: "viewer",
+                createdAt: timestamp,
+                archivedAt: LocalValues.timestamp(from: day),
+                avatar: "Mm2.jpg"
+            ).insert(db)
+            try LocalMemberNameRow(userId: archivedUserId, name: "爱丽丝", email: nil).insert(db)
+            for (id, type, sortOrder) in [("food", "expense", 200), ("pocket", "asset", 5)] {
+                try LocalBookAccountRow(
+                    id: id, ledgerId: "ledger", name: nil, code: nil, type: type,
+                    sortOrder: sortOrder, parentId: nil, status: "active", icon: nil,
+                    flags: "[]", meta: nil, realAccountId: nil,
+                    createdAt: timestamp, updatedAt: timestamp
+                ).insert(db)
+            }
+            try LocalJournalEntryRow(
+                id: "e-archived", ledgerId: "ledger", entryNo: 1,
+                date: timestamp,
+                dateDayKey: LocalAggregation.localDayKey(day, tzOffsetMinutes: 480),
+                memo: nil, status: "posted", countsInLedger: true,
+                guestCreated: false, excludedFromBudget: false,
+                createdById: "u1", paidById: archivedUserId, projectId: nil,
+                address: nil, addressName: nil, latitude: nil, longitude: nil,
+                merchant: nil, createdAt: timestamp
+            ).insert(db)
+            try LocalJournalLineRow(
+                id: "e-archived-1", entryId: "e-archived", accountId: "food",
+                debitCents: 5_000, creditCents: 0, memo: nil
+            ).insert(db)
+            try LocalJournalLineRow(
+                id: "e-archived-2", entryId: "e-archived", accountId: "pocket",
+                debitCents: 0, creditCents: 5_000, memo: nil
+            ).insert(db)
+            try LocalEntryParticipantRow(
+                id: "e-archived-p1", entryId: "e-archived",
+                userId: archivedUserId, createdAt: timestamp
+            ).insert(db)
+        }
+
+        // Turnover: the archived member keeps their row, real name, and
+        // avatar file (no raw id text).
+        let reports = LocalReportRepository(database: database)
+        let turnover = try await reports.memberTurnover(ledgerId: "ledger", from: nil, to: nil)
+        let row = try XCTUnwrap(turnover.members.first { $0.userId == archivedUserId })
+        XCTAssertEqual(row.name, "爱丽丝", "the archived member's real name resolves")
+        XCTAssertEqual(row.avatar, "Mm2.jpg")
+        XCTAssertEqual(row.ledgerMemberId, "m2", "the roster row survived the archive")
+        XCTAssertEqual(row.turnover, 50.0)
+
+        // Assemble: participants/paidBy carry the resolved ref.
+        let journal = LocalJournalRepository(database: database)
+        let entries = try await database.writer.read { db in
+            let rows = try LocalJournalEntryRow
+                .filter(Column("ledger_id") == "ledger")
+                .fetchAll(db)
+            return try journal.assemble(rows, ledgerId: "ledger", db: db)
+        }
+        let assembled = try XCTUnwrap(entries.first)
+        XCTAssertEqual(assembled.paidBy?.name, "爱丽丝")
+        XCTAssertEqual(assembled.paidBy?.avatar, "Mm2.jpg")
+        XCTAssertEqual(assembled.participants?.first?.user?.name, "爱丽丝")
+
+        // The deleted-member shape: clear the references (the delete's
+        // contract) — the turnover row disappears.
+        try await database.writer.write { db in
+            try db.execute(
+                sql: "UPDATE qianlai_journal_entry SET paid_by_id = NULL WHERE id = ?",
+                arguments: ["e-archived"]
+            )
+            try db.execute(
+                sql: "DELETE FROM qianlai_journal_entry_participant WHERE entry_id = ?",
+                arguments: ["e-archived"]
+            )
+            try LocalLedgerMemberRow.deleteOne(db, key: "m2")
+        }
+        let afterDelete = try await reports.memberTurnover(ledgerId: "ledger", from: nil, to: nil)
+        XCTAssertFalse(afterDelete.members.contains { $0.userId == archivedUserId }, "a deleted member leaves no turnover row")
     }
 }
 

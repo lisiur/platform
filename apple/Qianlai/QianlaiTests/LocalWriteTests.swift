@@ -1188,6 +1188,129 @@ final class LocalWriteTests: XCTestCase {
         }
     }
 
+    // MARK: - Archived members & the active-roster rule (ISSUE-639)
+
+    /// The archived-member fixtures: a ledger owned by the host identity
+    /// (the app shape — no reset per《LocalIdentity测试缝》) plus one
+    /// virtual member, later archived.
+    private nonisolated func makeArchivedMemberFixture(
+        database: LocalDatabase
+    ) async throws -> (ledgerId: String, memberRowId: String, memberUserId: String) {
+        let ledgerRepository = LocalLedgerRepository(database: database)
+        let ledger = try await ledgerRepository.create(
+            name: "归档成员账本", description: nil, currency: "CNY",
+            seedStarterAccounts: true, ownerId: LocalIdentity.userId
+        )
+        let members = LocalMemberRepository(database: database)
+        let member = try await members.add(ledgerId: ledger.id, name: "归档目标")
+        try await members.archive(memberRowId: member.id)
+        return (ledger.id, member.id, member.userId)
+    }
+
+    func testArchivedMemberRejectedAsNewAssignment() async throws {
+        let database = try makeDatabase()
+        let fixture = try await makeArchivedMemberFixture(database: database)
+        let write = LocalJournalWriteRepository(database: database)
+        let accounts = try await accounts(ledgerId: fixture.ledgerId, database: database)
+        let food = try XCTUnwrap(accounts.first { $0.code == "food" })
+        let pocket = try XCTUnwrap(accounts.first { $0.code == "defaultAccount" })
+
+        var tagged = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 10)
+        tagged.participantUserIds = [fixture.memberUserId]
+        do {
+            _ = try await write.createEntry(ledgerId: fixture.ledgerId, creatorId: LocalIdentity.userId, draft: tagged)
+            XCTFail("an archived member cannot be tagged on a NEW entry")
+        } catch let error as LocalValidationError {
+            XCTAssertTrue(error.message.contains("members of this ledger"))
+        }
+
+        var paid = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 10)
+        paid.paidByUserId = fixture.memberUserId
+        do {
+            _ = try await write.createEntry(ledgerId: fixture.ledgerId, creatorId: LocalIdentity.userId, draft: paid)
+            XCTFail("an archived member cannot pay a NEW entry")
+        } catch let error as LocalValidationError {
+            XCTAssertTrue(error.message.contains("payer"))
+        }
+    }
+
+    func testStoredParticipantEchoKeepsArchivedHistoryEditable() async throws {
+        let database = try makeDatabase()
+        // The member must be ACTIVE at write time (only new assignments
+        // exclude archived), so build the ledger fresh and archive after.
+        let ledgerRepository = LocalLedgerRepository(database: database)
+        let ledger = try await ledgerRepository.create(
+            name: "回声账本", description: nil, currency: "CNY",
+            seedStarterAccounts: true, ownerId: LocalIdentity.userId
+        )
+        let members = LocalMemberRepository(database: database)
+        let member = try await members.add(ledgerId: ledger.id, name: "历史成员")
+        let write = LocalJournalWriteRepository(database: database)
+        let accounts = try await accounts(ledgerId: ledger.id, database: database)
+        let food = try XCTUnwrap(accounts.first { $0.code == "food" })
+        let pocket = try XCTUnwrap(accounts.first { $0.code == "defaultAccount" })
+
+        var tagged = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 10)
+        tagged.participantUserIds = [member.userId]
+        let entry = try await write.createEntry(ledgerId: ledger.id, creatorId: LocalIdentity.userId, draft: tagged)
+
+        // Archive, then edit the entry echoing the SAME participant set
+        // back — the stored-echo exemption keeps the history intact and
+        // the edit passes.
+        try await members.archive(memberRowId: member.id)
+        var echo = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 12)
+        echo.participantUserIds = [member.userId]
+        let updated = try await write.updateEntry(
+            ledgerId: ledger.id, entryId: entry.id, editorId: LocalIdentity.userId, draft: echo
+        )
+        XCTAssertEqual(updated.participants?.map(\.userId), [member.userId], "the archived reference survives the edit")
+
+        // A DIFFERENT assignment — re-tagging the archived member onto an
+        // entry without them — is a new assignment and must throw.
+        var reassign = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 10)
+        reassign.participantUserIds = [member.userId]
+        let freshEntry = try await write.createEntry(
+            ledgerId: ledger.id, creatorId: LocalIdentity.userId,
+            draft: draft(debitAccount: food.id, creditAccount: pocket.id, amount: 10)
+        )
+        do {
+            _ = try await write.updateEntry(
+                ledgerId: ledger.id, entryId: freshEntry.id, editorId: LocalIdentity.userId, draft: reassign
+            )
+            XCTFail("re-tagging an archived member is a new assignment — refused")
+        } catch let error as LocalValidationError {
+            XCTAssertTrue(error.message.contains("members of this ledger"))
+        }
+    }
+
+    func testPayerStoredEchoRegressionHoldsForArchivedMembers() async throws {
+        let database = try makeDatabase()
+        let ledgerRepository = LocalLedgerRepository(database: database)
+        let ledger = try await ledgerRepository.create(
+            name: "付款回声账本", description: nil, currency: "CNY",
+            seedStarterAccounts: true, ownerId: LocalIdentity.userId
+        )
+        let members = LocalMemberRepository(database: database)
+        let member = try await members.add(ledgerId: ledger.id, name: "付款人")
+        let write = LocalJournalWriteRepository(database: database)
+        let accounts = try await accounts(ledgerId: ledger.id, database: database)
+        let food = try XCTUnwrap(accounts.first { $0.code == "food" })
+        let pocket = try XCTUnwrap(accounts.first { $0.code == "defaultAccount" })
+
+        var paid = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 10)
+        paid.paidByUserId = member.userId
+        let entry = try await write.createEntry(ledgerId: ledger.id, creatorId: LocalIdentity.userId, draft: paid)
+
+        try await members.archive(memberRowId: member.id)
+        // Echo the stored payer back: kept WITHOUT the roster check.
+        var echo = draft(debitAccount: food.id, creditAccount: pocket.id, amount: 11)
+        echo.paidByUserId = member.userId
+        let updated = try await write.updateEntry(
+            ledgerId: ledger.id, entryId: entry.id, editorId: LocalIdentity.userId, draft: echo
+        )
+        XCTAssertEqual(updated.paidById, member.userId)
+    }
+
     /// The report's exact scenario, L1: the ledger was created on another
     /// device (the roster holds that device alone), THIS device writes its
     /// first entry — the seed joins the roster with the write, the entry

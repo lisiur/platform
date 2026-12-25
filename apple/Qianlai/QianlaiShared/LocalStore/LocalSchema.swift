@@ -39,6 +39,7 @@ nonisolated enum LocalSchema {
         registerV5(&migrator)
         registerV6(&migrator)
         registerV7(&migrator)
+        registerV8(&migrator)
     }
 
     private static func registerV1(_ migrator: inout DatabaseMigrator) {        migrator.registerMigration("v1") { db in
@@ -422,6 +423,25 @@ nonisolated enum LocalSchema {
                     entry_id TEXT PRIMARY KEY NOT NULL,
                     swept_at TEXT
                 )
+                """)
+        }
+    }
+
+    /// v8 — the ledger-level virtual roster (ISSUE-639): the member row
+    /// grows two optional columns the single-user era never needed.
+    /// `archived_at` NULL = active; set = archived (the roster row and its
+    /// history stay, only NEW assignments exclude the member). `avatar` is
+    /// the thumbnail's file name inside `LocalAvatarStore.directory()`
+    /// (`M<rowId>.jpg`) — the bytes live on disk, the row carries the
+    /// reference (the attachment rows' shape). No new table, no constraint
+    /// change: UNIQUE(ledger_id, user_id) stands.
+    private static func registerV8(_ migrator: inout DatabaseMigrator) {
+        migrator.registerMigration("v8-member-roster") { db in
+            try db.execute(sql: """
+                ALTER TABLE qianlai_ledger_member ADD COLUMN archived_at TEXT
+                """)
+            try db.execute(sql: """
+                ALTER TABLE qianlai_ledger_member ADD COLUMN avatar TEXT
                 """)
         }
     }

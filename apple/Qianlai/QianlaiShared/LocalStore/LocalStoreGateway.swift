@@ -30,6 +30,7 @@ final class LocalStoreGateway {
     private(set) var reportRepository: LocalReportRepository?
     private(set) var journalWriteRepository: LocalJournalWriteRepository?
     private(set) var settingsWriteRepository: LocalSettingsWriteRepository?
+    private(set) var memberRepository: LocalMemberRepository?
     private(set) var attachmentStore: LocalAttachmentStore?
     private var localLedgerIds: Set<String> = []
     private var activated = false
@@ -55,6 +56,7 @@ final class LocalStoreGateway {
         reportRepository = LocalReportRepository(database: database)
         journalWriteRepository = LocalJournalWriteRepository(database: database)
         settingsWriteRepository = LocalSettingsWriteRepository(database: database)
+        memberRepository = LocalMemberRepository(database: database)
         attachmentStore = LocalAttachmentStore(database: database)
         // One tiny id-list query at launch — the routing predicate must be
         // correct from the first store call, not from whenever the async

@@ -54,12 +54,28 @@ nonisolated final class LocalTransferImport {
 
     // MARK: - Source reading
 
-    /// A parsed transfer file: the document plus the archive's photo
-    /// bytes (entry-name → bytes, prefix stripped).
+    /// A parsed transfer file: the document plus the archive's photo and
+    /// member-avatar bytes (entry-name → bytes, prefix stripped).
     struct Source {
         var document: LedgerExportDocument
         var photos: [String: Data]
+        /// The `members/` entries' avatar bytes (ISSUE-639), keyed by the
+        /// `TransferMember.avatarFile` references. Empty for a bare
+        /// document or a no-avatars archive.
+        var avatars: [String: Data]
         var kind: String
+
+        init(
+            document: LedgerExportDocument,
+            photos: [String: Data],
+            avatars: [String: Data] = [:],
+            kind: String
+        ) {
+            self.document = document
+            self.photos = photos
+            self.avatars = avatars
+            self.kind = kind
+        }
     }
 
     enum ImportError: LocalizedError {
@@ -97,12 +113,15 @@ nonisolated final class LocalTransferImport {
         if isZip {
             let entries = try LocalZipArchive.readEntries(from: data)
             var photos: [String: Data] = [:]
+            var avatars: [String: Data] = [:]
             var documentData: Data?
             for entry in entries {
                 if entry.name == TransferFormat.documentEntry {
                     documentData = entry.data
                 } else if entry.name.hasPrefix(TransferFormat.photoPrefix) {
                     photos[String(entry.name.dropFirst(TransferFormat.photoPrefix.count))] = entry.data
+                } else if entry.name.hasPrefix(TransferFormat.memberAvatarPrefix) {
+                    avatars[String(entry.name.dropFirst(TransferFormat.memberAvatarPrefix.count))] = entry.data
                 }
                 // `ledger.xlsx` and anything else: the local import reads
                 // the lossless half only.
@@ -113,13 +132,14 @@ nonisolated final class LocalTransferImport {
             return Source(
                 document: try parseDocument(documentData),
                 photos: photos,
+                avatars: avatars,
                 kind: "archive"
             )
         }
         guard let text = String(data: data, encoding: .utf8), text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") else {
             throw ImportError.unrecognizedFormat
         }
-        return Source(document: try parseDocument(data), photos: [:], kind: "document")
+        return Source(document: try parseDocument(data), photos: [:], avatars: [:], kind: "document")
     }
 
     private static func parseDocument(_ data: Data) throws -> LedgerExportDocument {
@@ -264,9 +284,15 @@ nonisolated final class LocalTransferImport {
                     continue
                 }
                 let userId = person.key
+                let rowId = UUID().uuidString
+                let roster = try importedMemberExtras(
+                    document: document, personKey: person.key,
+                    rowId: rowId, avatars: source.avatars
+                )
                 try LocalLedgerMemberRow(
-                    id: UUID().uuidString, ledgerId: ledgerId,
-                    userId: userId, role: "viewer", createdAt: timestamp
+                    id: rowId, ledgerId: ledgerId,
+                    userId: userId, role: "viewer", createdAt: timestamp,
+                    archivedAt: roster.archivedAt, avatar: roster.avatarFile
                 ).insert(db)
                 // The v5 side table keeps the name/email the document
                 // carried (export + upgrade read it back) — insert-if-
@@ -621,6 +647,27 @@ nonisolated final class LocalTransferImport {
                 """,
             arguments: [person.key, person.name, person.email]
         )
+    }
+
+    /// The roster fields an imported member row carries from the document
+    /// (ISSUE-639): the archive stamp, and the avatar — when the zip
+    /// brought the bytes — written under the NEW row's canonical file
+    /// name. Both degrade silently: a pre-roster document (or a
+    /// no-photos export) imports a plain active, faceless member.
+    private func importedMemberExtras(
+        document: LedgerExportDocument,
+        personKey: String,
+        rowId: String,
+        avatars: [String: Data]
+    ) throws -> (archivedAt: String?, avatarFile: String?) {
+        guard let member = document.members.first(where: { $0.key == personKey }) else {
+            return (nil, nil)
+        }
+        var avatarFile: String?
+        if let reference = member.avatarFile, let bytes = avatars[reference] {
+            avatarFile = try LocalAvatarStore().write(memberRowId: rowId, data: bytes)
+        }
+        return (member.archivedAt, avatarFile)
     }
 
     /// The ledger-scope quickEntry preference, upserted — merge lands in a
@@ -1173,11 +1220,19 @@ nonisolated final class LocalTransferImport {
             // The name row is insert-if-absent — a person an earlier
             // import into another ledger recorded already has one
             // (the table's UNIQUE user_id), and that record stays.
+            // ISSUE-639: the document's archive stamp and avatar ride
+            // along (the shared `importedMemberExtras`).
             var createdPeople = 0
             for person in review.peopleToCreate {
+                let rowId = UUID().uuidString
+                let roster = try importedMemberExtras(
+                    document: document, personKey: person.key,
+                    rowId: rowId, avatars: source.avatars
+                )
                 try LocalLedgerMemberRow(
-                    id: UUID().uuidString, ledgerId: ledgerId,
-                    userId: person.key, role: "viewer", createdAt: timestamp
+                    id: rowId, ledgerId: ledgerId,
+                    userId: person.key, role: "viewer", createdAt: timestamp,
+                    archivedAt: roster.archivedAt, avatar: roster.avatarFile
                 ).insert(db)
                 try ensureMemberNameRow(person, db: db)
                 review.userIdByPersonKey[person.key] = person.key

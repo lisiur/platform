@@ -52,6 +52,33 @@ nonisolated struct LocalLedgerMemberRow: Codable, Equatable, FetchableRecord, Pe
     var userId: String
     var role: String
     var createdAt: String
+    /// v8 (ISSUE-639): NULL = active; set = archived (roster row and its
+    /// history stay, only new assignments exclude the member).
+    var archivedAt: String?
+    /// v8: the avatar thumbnail's file name inside `LocalAvatarStore`'s
+    /// directory (`M<rowId>.jpg`) — the bytes live on disk.
+    var avatar: String?
+
+    init(
+        id: String,
+        ledgerId: String,
+        userId: String,
+        role: String,
+        createdAt: String,
+        archivedAt: String? = nil,
+        avatar: String? = nil
+    ) {
+        self.id = id
+        self.ledgerId = ledgerId
+        self.userId = userId
+        self.role = role
+        self.createdAt = createdAt
+        self.archivedAt = archivedAt
+        self.avatar = avatar
+    }
+
+    /// The archive flag as a plain bool (readers that don't care when).
+    var isArchived: Bool { archivedAt != nil }
 }
 
 nonisolated struct LocalBookAccountRow: Codable, Equatable, FetchableRecord, PersistableRecord {

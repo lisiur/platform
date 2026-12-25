@@ -437,13 +437,22 @@ struct JournalFilterButton: View {
     /// Participant filter options, scoped to the active project filter
     /// when one is set — a project's entries can only be tagged with that
     /// project's members, including outsiders who hold no roster row.
-    /// Falls back to the full ledger roster otherwise.
+    /// Falls back to the ledger roster's ACTIVE members otherwise (the
+    /// archived partition rides separately below).
     private var participantCandidates: [EntryPerson] {
         if let projectId = store.projectFilterId,
            let project = ledgerProjects.first(where: { $0.id == projectId }) {
             return project.members.map(\.entryPerson)
         }
         return memberStore.members.map(\.entryPerson)
+    }
+
+    /// The archived partition (F3): filterable so an archived member's
+    /// 存量 flows stay reachable. Empty under a project filter — that
+    /// scope speaks the project's own membership.
+    private var archivedCandidates: [EntryPerson] {
+        guard store.projectFilterId == nil else { return [] }
+        return memberStore.archivedMembers.map(\.entryPerson)
     }
 
     /// The project currently claiming scope in the ledger switcher.
@@ -483,8 +492,12 @@ struct JournalFilterButton: View {
                 }
                 // The participant pick rides right under the kind axis
                 // (Lisiur's order): options scoped to the active project
-                // filter when one is set, else the full ledger roster.
-                if !participantCandidates.isEmpty {
+                // filter when one is set, else the ledger roster split
+                // into its active and archived partitions (F3 — an
+                // archived member's存量 flows stay filterable). The
+                // section-bottom「管理成员」push opens the roster editor
+                // (the host's store follows on return).
+                if !participantCandidates.isEmpty || !archivedCandidates.isEmpty {
                     Section {
                         Picker(
                             L10n.string("journal.filterParticipant", defaultValue: "Participant"),
@@ -494,8 +507,27 @@ struct JournalFilterButton: View {
                             )
                         ) {
                             Text(L10n.string("journal.filterAllMembers", defaultValue: "All Members")).tag("")
-                            ForEach(participantCandidates) { member in
-                                Text(member.displayName).tag(member.id)
+                            Section(L10n.string("members.section.active", defaultValue: "成员")) {
+                                ForEach(participantCandidates) { member in
+                                    Text(member.displayName).tag(member.id)
+                                }
+                            }
+                            if !archivedCandidates.isEmpty {
+                                Section(L10n.string("members.section.archived", defaultValue: "已归档")) {
+                                    ForEach(archivedCandidates) { member in
+                                        Text(member.displayName).tag(member.id)
+                                    }
+                                }
+                            }
+                        }
+                        if let ledger = ledgerStore.activeLedger {
+                            NavigationLink {
+                                MemberManageView(ledger: ledger, memberStore: memberStore)
+                            } label: {
+                                Label(
+                                    L10n.string("members.manage", defaultValue: "管理成员"),
+                                    systemImage: "person.2"
+                                )
                             }
                         }
                     }

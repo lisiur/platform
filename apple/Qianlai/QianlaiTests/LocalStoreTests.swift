@@ -21,14 +21,14 @@ final class LocalStoreTests: XCTestCase {
 
     func testOpeningMigratesAndIsIdempotent() throws {
         let database = try makeDatabase()
-        XCTAssertEqual(database.appliedMigrationCount, 7, "v1 schema + v2 attachments + v3 tombstones + v4 synced-registry + v5 member names + v6 change-tag registry + v7 sweep authority")
+        XCTAssertEqual(database.appliedMigrationCount, 8, "v1 schema + v2 attachments + v3 tombstones + v4 synced-registry + v5 member names + v6 change-tag registry + v7 sweep authority + v8 member roster")
         // Re-opening the SAME FILE re-runs the migrator — a no-op, no throw
         // (GRDB records applied versions in grdb_migrations).
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("local-store-tests-\(UUID().uuidString).sqlite3")
         _ = try LocalDatabase(fileURL: url)
         let reopened = try LocalDatabase(fileURL: url)
-        XCTAssertEqual(reopened.appliedMigrationCount, 7, "idempotent re-migration")
+        XCTAssertEqual(reopened.appliedMigrationCount, 8, "idempotent re-migration")
         try? FileManager.default.removeItem(at: url)
     }
 

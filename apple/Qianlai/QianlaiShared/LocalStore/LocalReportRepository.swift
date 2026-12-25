@@ -229,6 +229,13 @@ nonisolated final class LocalReportRepository {
             ledgerId: ledgerId
         )
         let (memberRows, memberByUserId) = try await ledgerMembers(ledgerId: ledgerId)
+        // The single resolution point (ISSUE-639): archived members keep
+        // their roster rows, so their real names resolve directly; the
+        // side table covers ids with no roster row; only a completely
+        // unknown id degrades to the raw id text.
+        let resolver = try await database.writer.read { db in
+            try LocalMemberRepository.resolver(ledgerId: ledgerId, db: db)
+        }
         var order: [String] = []
         var aggregates: [String: (turnover: Double, entries: Int)] = [:]
         for entry in entries {
@@ -245,19 +252,11 @@ nonisolated final class LocalReportRepository {
         let rows = order.map { userId -> MemberTurnoverRow in
             let aggregate = aggregates[userId] ?? (0, 0)
             let member = memberByUserId[userId]
-            let fallbackName = userId
             return MemberTurnoverRow(
                 userId: userId,
                 ledgerMemberId: member?.id,
-                name: member.map { memberRow in
-                    // The local member is the install identity — render
-                    // its display label; any other id (post-remap residue)
-                    // falls back to the raw id.
-                    memberRow.userId == LocalIdentity.userId
-                        ? LocalIdentity.displayName
-                        : userId
-                } ?? fallbackName,
-                avatar: nil,
+                name: resolver.displayName(for: userId),
+                avatar: resolver.avatarFile(for: userId),
                 role: member.map { LedgerRole(rawValue: $0.role) ?? .guest } ?? .guest,
                 entryCount: aggregate.entries,
                 turnover: (aggregate.turnover * 100).rounded() / 100
@@ -443,8 +442,14 @@ nonisolated final class LocalReportRepository {
                 .fetchAll(db)
         }
         let memberUserIds = memberRows.map(\.userId).sorted()
+        // The settlement card's member facts ride the same single
+        // resolution point (ISSUE-639): real names off the roster/name
+        // chain — the old「everyone renders as 我」degradation is gone.
+        let memberResolver = try await database.writer.read { db in
+            try LocalMemberRepository.resolver(ledgerId: ledgerId, db: db)
+        }
         let memberInfo: [String: EntryUserRef] = Dictionary(
-            memberRows.map { ($0.userId, LocalIdentity.userRef(id: $0.userId)) },
+            memberRows.map { ($0.userId, memberResolver.userRef(for: $0.userId)) },
             uniquingKeysWith: { first, _ in first }
         )
         var settlement: [String: (paid: Int, share: Int)] = [:]
